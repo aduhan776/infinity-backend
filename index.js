@@ -3151,11 +3151,21 @@ function validateAiExamPattern(p) {
   const confidence = String(p.confidence || '').toLowerCase();
   if (confidence !== 'high' && confidence !== 'medium') return { reason: `confidence ${confidence || 'missing'}` };
 
-  const hasSectionalTiming = p.has_sectional_timing === true;
+  let hasSectionalTiming = p.has_sectional_timing === true;
   const duration = toFiniteNumber(p.total_duration_min);
   if (!Number.isInteger(duration) || duration < 10 || duration > 300) return { reason: 'bad duration' };
 
   if (!Array.isArray(p.sections) || p.sections.length < 1 || p.sections.length > 8) return { reason: 'bad section count' };
+
+  // Some exams time a whole session/group, not each section (SSC MTS:
+  // 45 min per session). Our sections can't express that, so when the
+  // per-section times are missing or don't add up, keep the pattern and use
+  // one overall timer instead of throwing it away.
+  if (hasSectionalTiming) {
+    const times = p.sections.map(s => toFiniteNumber(s?.time_min));
+    const allValid = times.every(t => Number.isInteger(t) && t >= 1 && t <= 180);
+    if (!allValid || times.reduce((a, b) => a + b, 0) !== duration) hasSectionalTiming = false;
+  }
 
   const usedKeys = new Set();
   const usedNames = new Set();
@@ -3200,10 +3210,6 @@ function validateAiExamPattern(p) {
 
   const totalQuestions = sections.reduce((sum, s) => sum + s.questions, 0);
   if (totalQuestions < 10 || totalQuestions > 300) return { reason: 'bad total questions' };
-  if (hasSectionalTiming && sections.reduce((sum, s) => sum + s.time_min, 0) !== duration) {
-    return { reason: 'sectional times do not add up to the duration' };
-  }
-
   const totalMarks = Math.round(sections.reduce((sum, s) => sum + s.questions * s.marks_per_q, 0) * 100) / 100;
 
   const cleanAliasList = (list) => [...new Set(
@@ -3408,7 +3414,8 @@ function aiLookupResponse(res, { kind, row = null, rows = null, options = null, 
 
 // ----------------------------------------------------------------------
 // 🎯 ROUTE: AI LOOKUP FOR AN EXAM NOT IN THE TABLE
-// POST /api/exam-patterns/ai-lookup   body: { q: string, round?: 1 | 2 }
+// POST /api/exam-patterns/ai-lookup
+//   body: { q: string, round?: 1 | 2, skipTable?: boolean }
 //   round 2 = the student tapped one of the "options" chips; Gemini must
 //   then answer pattern or not_found (max two rounds of clarification).
 // Response (success: true):
@@ -3421,6 +3428,9 @@ app.post('/api/exam-patterns/ai-lookup', requireAuth, rateLimitExamPatternAiLook
   try {
     const queryRaw = cleanAiText(req.body?.q, 80);
     const isFinalRound = Number(req.body?.round) === 2;
+    // skipTable: the student saw the table's chips (e.g. "delhi police" ->
+    // SSC CPO SI) and tapped "none of these". An EXACT table match still wins.
+    const skipTable = req.body?.skipTable === true;
     const userId = req.verifiedUserId; // ✅ server-verified
 
     if (queryRaw.length < 3) {
@@ -3430,7 +3440,8 @@ app.post('/api/exam-patterns/ai-lookup', requireAuth, rateLimitExamPatternAiLook
     // 1) Table first.
     const index = await getExamPatternIndex();
     const tableHit = matchExamPatterns(queryRaw, index);
-    if (tableHit.match !== 'none') {
+    const isExactTableHit = tableHit.match === 'single';
+    if (tableHit.match !== 'none' && (!skipTable || isExactTableHit)) {
       return aiLookupResponse(res, { kind: 'table', rows: tableHit.rows, source: 'table' });
     }
 
