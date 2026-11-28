@@ -2786,4 +2786,312 @@ app.get('/api/tests/rankings', requireAuth, async (req, res) => {
   }
 });
 
+// ======================================================================
+// 🧭 EXAM PATTERNS — "Quick setup" for the AI Labs Full Mock.
+// The student types an exam name ("cgl tier 2", "cpo", "ssc") and gets
+// the official pattern (sections, questions, sectional timing, marking)
+// instead of filling the whole Full Mock form by hand.
+//
+// Patterns come ONLY from the exam_patterns table — never generated on
+// the fly here. A wrong pattern would quietly put every student who picks
+// that exam on a wrong mock, so this phase uses zero Gemini calls.
+//
+// exam_patterns has RLS enabled with ZERO policies (same as question_pool),
+// so this backend is the only door into it. The table is tiny and changes
+// rarely, so it is cached in memory and searched in JS rather than hitting
+// the database on every keystroke.
+// ======================================================================
+
+// >>> EXAM_PATTERN_MATCHER_START (pure functions — no I/O, unit-testable)
+
+// Words that carry no meaning for picking an exam: "SSC CGL Tier 2 mock
+// test" and "cgl 2" must land on the same row.
+const EXAM_SEARCH_FILLER_WORDS = new Set([
+  'tier', 'paper', 'stage', 'exam', 'examination', 'test', 'mock', 'full',
+  'the', 'of', 'for', 'ka', 'ki', 'ke'
+]);
+
+// Roman numerals and number words people actually type for stages.
+const EXAM_SEARCH_NUMBER_WORDS = {
+  i: '1', ii: '2', iii: '3', iv: '4',
+  one: '1', two: '2', three: '3', four: '4',
+  first: '1', second: '2', third: '3', fourth: '4'
+};
+
+// Turns any exam-ish text into comparable tokens:
+//   "SSC CGL Tier-II" -> ["cgl", "2"]   (family tokens like "ssc" dropped)
+//   "tier1" -> ["1"],  "2nd paper" -> ["2"]
+// familyTokens is optional: without it, family words are kept (used to
+// detect a family-only query like "ssc").
+function examSearchTokens(text, familyTokens) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/\b(\d+)(st|nd|rd|th)\b/g, '$1')   // 1st -> 1, 12th -> 12
+    .replace(/([a-z])(\d)/g, '$1 $2')           // tier1 -> tier 1, cgl2 -> cgl 2
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean)
+    .map(t => EXAM_SEARCH_NUMBER_WORDS[t] || t)
+    .filter(t => !EXAM_SEARCH_FILLER_WORDS.has(t))
+    .filter(t => !(familyTokens && familyTokens.has(t)));
+}
+
+// Precomputes every key a row can be found by.
+//   examKeys:  the exam as a whole ("cgl", "combined graduate level") —
+//              matching one of these means "which stage?" must be asked.
+//   stageKeys: one specific stage ("cgl 2", "cgl mains", and every exam
+//              key + the stage number, e.g. "sub inspector 2").
+function buildExamPatternIndex(rows) {
+  const familyTokens = new Set((rows || []).flatMap(r => examSearchTokens(r.family)));
+  const keyOf = (text) => examSearchTokens(text, familyTokens).join(' ');
+
+  const entries = (rows || []).map(row => {
+    const examKeys = new Set(
+      [row.exam_name, ...(row.exam_aliases || [])].map(keyOf).filter(Boolean)
+    );
+    const stageKey = keyOf(row.stage_name);
+    const stageKeys = new Set([
+      keyOf(row.display_name),
+      ...(row.aliases || []).map(keyOf),
+      ...[...examKeys].map(k => (stageKey ? `${k} ${stageKey}` : k))
+    ].filter(Boolean));
+
+    return {
+      row,
+      familyTokens: examSearchTokens(row.family),
+      examKeys,
+      stageKeys,
+      allKeyTokens: [...examKeys, ...stageKeys].map(k => k.split(' '))
+    };
+  });
+
+  return {
+    familyTokens,
+    entries,
+    byId: new Map(entries.map(e => [e.row.id, e.row]))
+  };
+}
+
+function sortExamPatternRows(rows) {
+  return [...rows].sort((a, b) =>
+    String(a.display_name).localeCompare(String(b.display_name), 'en', { numeric: true })
+  );
+}
+
+// Decides what the student meant. Always returns one of:
+//   { match: 'single',   rows: [row] }   -> open its summary directly
+//   { match: 'multiple', rows: [...] }   -> show chips, student picks one
+//   { match: 'none',     rows: [] }      -> not in the table (Phase 2:
+//                                           this is where Gemini will step in)
+// Order matters: an exact stage beats an exact exam, which beats a
+// family word, which beats a partial (prefix) match.
+function matchExamPatterns(query, index) {
+  const none = { match: 'none', rows: [] };
+  if (!index || !index.entries.length) return none;
+
+  const rawTokens = examSearchTokens(query);
+  if (!rawTokens.length) return none;
+
+  const pick = (entries) => {
+    const rows = sortExamPatternRows(entries.map(e => e.row));
+    return { match: rows.length === 1 ? 'single' : 'multiple', rows };
+  };
+
+  const key = examSearchTokens(query, index.familyTokens).join(' ');
+
+  // 1) Only family words were typed ("ssc", "ssc exam") -> every exam in it.
+  if (!key) {
+    const familyHits = index.entries.filter(e => e.familyTokens.some(t => rawTokens.includes(t)));
+    return familyHits.length ? { match: 'multiple', rows: sortExamPatternRows(familyHits.map(e => e.row)) } : none;
+  }
+
+  // 2) Exact stage ("cgl tier 2", "si paper 1", "chsl mains").
+  const stageHits = index.entries.filter(e => e.stageKeys.has(key));
+  if (stageHits.length) return pick(stageHits);
+
+  // 3) Exact exam without a stage ("cgl", "sub inspector") -> ask which stage.
+  const examHits = index.entries.filter(e => e.examKeys.has(key));
+  if (examHits.length) return pick(examHits);
+
+  // 4) Partial typing ("ch", "delhi police", "cgl t"): every typed token must
+  //    be the start of some token of the same key. Always returned as chips,
+  //    never auto-opened, because a partial guess can be wrong. Pure-number
+  //    queries ("1") are skipped — they would match every stage of everything.
+  const queryTokens = key.split(' ');
+  if (key.replace(/\s/g, '').length < 2 || queryTokens.every(t => /^\d+$/.test(t))) return none;
+
+  const prefixHits = index.entries.filter(e =>
+    e.allKeyTokens.some(keyTokens => queryTokens.every(q => keyTokens.some(t => t.startsWith(q))))
+  );
+  return prefixHits.length ? { match: 'multiple', rows: sortExamPatternRows(prefixHits.map(e => e.row)) } : none;
+}
+
+// <<< EXAM_PATTERN_MATCHER_END
+
+// Short form for search results, chips and the dropdown list.
+function toExamPatternSummary(row) {
+  return {
+    id: row.id,
+    displayName: row.display_name,
+    examName: row.exam_name,
+    stageName: row.stage_name,
+    totalQuestions: row.total_questions,
+    totalDurationMin: row.total_duration_min,
+    status: row.status,
+    origin: row.origin
+  };
+}
+
+// Full pattern for the summary window. examKey is the canonical tag the
+// frontend must send to build-test as `exam` (NOT the student's free-text
+// title), so every student taking "SSC CGL" mocks shares one pool.
+// poolSubject is the short subject tag already used in question_pool.
+function toExamPatternDetail(row) {
+  return {
+    ...toExamPatternSummary(row),
+    family: row.family,
+    examKey: row.exam_key,
+    totalMarks: Number(row.total_marks),
+    hasSectionalTiming: row.has_sectional_timing,
+    sourceNote: row.source_note,
+    effectiveYear: row.effective_year,
+    lastVerified: row.last_verified,
+    sections: (row.sections || []).map(s => ({
+      key: s.key,
+      name: s.name,
+      poolSubject: s.pool_subject,
+      group: s.group,
+      questions: Number(s.questions),
+      marksPerQuestion: Number(s.marks_per_q),
+      negativePerQuestion: Number(s.neg_per_q),
+      timeMin: Number(s.time_min),
+      qualifying: s.qualifying === true
+    }))
+  };
+}
+
+// review_note and created_by are deliberately NOT selected — they are
+// internal (verification notes / who triggered an AI draft) and must never
+// reach a student's browser.
+const EXAM_PATTERN_COLUMNS = 'id, family, exam_name, exam_key, stage_name, display_name, aliases, exam_aliases, sections, total_questions, total_marks, total_duration_min, has_sectional_timing, origin, status, source_note, effective_year, last_verified';
+const EXAM_PATTERN_CACHE_TTL_MS = 5 * 60 * 1000; // a status change in the SQL editor shows up within 5 min
+
+let examPatternCache = { index: null, loadedAt: 0, loading: null };
+
+async function getExamPatternIndex() {
+  const isFresh = examPatternCache.index && (Date.now() - examPatternCache.loadedAt < EXAM_PATTERN_CACHE_TTL_MS);
+  if (isFresh) return examPatternCache.index;
+
+  // Many searches can arrive together right after the cache expires; they
+  // all wait on ONE database read instead of each starting their own.
+  if (examPatternCache.loading) return examPatternCache.loading;
+
+  examPatternCache.loading = (async () => {
+    try {
+      const { data, error } = await supabase.from('exam_patterns').select(EXAM_PATTERN_COLUMNS);
+      if (error) throw error;
+      const index = buildExamPatternIndex(data || []);
+      examPatternCache = { index, loadedAt: Date.now(), loading: null };
+      return index;
+    } catch (err) {
+      examPatternCache.loading = null;
+      // A refresh failed but we still have an older copy: keep serving it
+      // rather than breaking Quick setup over a temporary DB hiccup.
+      if (examPatternCache.index) {
+        console.warn("⚠️ Exam pattern refresh failed — serving the cached copy:", err?.message || err);
+        return examPatternCache.index;
+      }
+      throw err;
+    }
+  })();
+
+  return examPatternCache.loading;
+}
+
+// Search runs as the student types (debounced on the client), so it gets
+// a looser cap than build-test — it is a cheap in-memory lookup.
+const rateLimitExamPatternSearch = createPerMinuteRateLimit('exam-pattern-search', 60);
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// ----------------------------------------------------------------------
+// 🎯 ROUTE: LIST ALL EXAM PATTERNS (for the Quick setup dropdown)
+// ----------------------------------------------------------------------
+app.get('/api/exam-patterns', requireAuth, async (req, res) => {
+  try {
+    const index = await getExamPatternIndex();
+    const rows = sortExamPatternRows(index.entries.map(e => e.row));
+    res.json({ success: true, patterns: rows.map(toExamPatternSummary) });
+  } catch (error) {
+    console.error("❌ Exam Pattern List Error:", error);
+    res.status(500).json({ success: false, error: "Could not load the exam list. Please try again." });
+  }
+});
+
+// ----------------------------------------------------------------------
+// 🎯 ROUTE: SEARCH EXAM PATTERNS BY NAME
+// GET /api/exam-patterns/search?q=cgl tier 2
+// Response: { match: 'single' | 'multiple' | 'none', results: [summary] }
+// Defined BEFORE /:id so "search" is never read as an id.
+// ----------------------------------------------------------------------
+app.get('/api/exam-patterns/search', requireAuth, rateLimitExamPatternSearch, async (req, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (q.length < 2) {
+      return res.status(400).json({ success: false, error: "Type at least 2 letters of the exam name." });
+    }
+    if (q.length > 80) {
+      return res.status(400).json({ success: false, error: "That exam name is too long." });
+    }
+
+    const index = await getExamPatternIndex();
+    const { match, rows } = matchExamPatterns(q, index);
+
+    res.json({ success: true, match, results: rows.map(toExamPatternSummary) });
+  } catch (error) {
+    console.error("❌ Exam Pattern Search Error:", error);
+    res.status(500).json({ success: false, error: "Could not search exams right now. Please try again." });
+  }
+});
+
+// ----------------------------------------------------------------------
+// 🎯 ROUTE: ONE EXAM PATTERN + WHAT IT WILL COST THIS STUDENT
+// GET /api/exam-patterns/:id
+// Phase 1 presets are Objective-only, so the cost is 1 AI Labs credit per
+// question. This number is only for showing up front — build-test still
+// enforces the real balance server-side on every batch.
+// ----------------------------------------------------------------------
+app.get('/api/exam-patterns/:id', requireAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!UUID_PATTERN.test(id)) {
+      return res.status(400).json({ success: false, error: "Invalid exam id." });
+    }
+
+    const index = await getExamPatternIndex();
+    const row = index.byId.get(id);
+    if (!row) return res.status(404).json({ success: false, error: "Exam pattern not found." });
+
+    const { data: profile, error: profileErr } = await supabase
+      .from('profiles')
+      .select('ai_labs_credits')
+      .eq('id', req.verifiedUserId) // ✅ server-verified
+      .single();
+    if (profileErr) throw profileErr;
+
+    const required = Number(row.total_questions) || 0;
+    const available = profile?.ai_labs_credits || 0;
+
+    res.json({
+      success: true,
+      pattern: toExamPatternDetail(row),
+      credits: { required, available, sufficient: available >= required }
+    });
+  } catch (error) {
+    console.error("❌ Exam Pattern Load Error:", error);
+    res.status(500).json({ success: false, error: "Could not load this exam pattern. Please try again." });
+  }
+});
+
 app.listen(PORT, () => console.log(`🔥 Production Secure Server running active on port: ${PORT}`));
