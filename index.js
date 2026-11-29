@@ -3144,8 +3144,15 @@ function validateAiExamPattern(p) {
   if (!p || typeof p !== 'object') return { reason: 'no pattern object' };
 
   const family = cleanAiText(p.family, 30);
-  const examName = cleanAiText(p.exam_name, 60);
   const stageName = cleanAiText(p.stage_name, 40);
+  let examName = cleanAiText(p.exam_name, 60);
+  // Gemini sometimes repeats the stage inside the exam name ("Haryana Police
+  // Constable Written Exam" + "Written Exam"), which doubles it in the
+  // display name. Strip it off the exam name.
+  if (stageName && examName.toLowerCase().endsWith(` ${stageName.toLowerCase()}`)) {
+    const stripped = examName.slice(0, examName.length - stageName.length).trim();
+    if (stripped.length >= 3) examName = stripped;
+  }
   if (family.length < 2 || examName.length < 3 || stageName.length < 1) return { reason: 'missing names' };
 
   const confidence = String(p.confidence || '').toLowerCase();
@@ -3172,7 +3179,7 @@ function validateAiExamPattern(p) {
   const sections = [];
 
   for (const s of p.sections) {
-    const name = cleanAiText(s?.name, 80);
+    const name = cleanAiText(s?.name, 60);
     const questions = toFiniteNumber(s?.questions);
     const marks = toFiniteNumber(s?.marks_per_q);
     const neg = toFiniteNumber(s?.neg_per_q) ?? 0;
@@ -3188,7 +3195,12 @@ function validateAiExamPattern(p) {
     const category = String(s?.category || '').toUpperCase();
     // Sections outside our five pool subjects (Hindi, General Science, ...)
     // get their own pool tag from their name, so build-test still works.
-    const poolSubject = AI_POOL_CATEGORIES.has(category) ? category : normalizeTag(name).slice(0, 40);
+    // A long mixed name ("General Studies, General Science, Current
+    // Affairs, ...") is cut to its first part ("GENERAL STUDIES") so the pool
+    // tag stays short and stable.
+    const poolSubject = AI_POOL_CATEGORIES.has(category)
+      ? category
+      : (normalizeTag(name.split(/[,;/&(]| and /i)[0]) || normalizeTag(name)).slice(0, 30).trim();
 
     let key = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 30) || 'section';
     for (let i = 2; usedKeys.has(key); i++) key = `${key.slice(0, 27)}_${i}`;
@@ -3255,6 +3267,8 @@ Decide ONE result:
 
 Rules for "pattern":
 - Only the objective MCQ written stage. Sections in the official paper order.
+- section name: short, at most 40 characters (e.g. "General Awareness", "Haryana GK").
+- exam_name must NOT include the stage (exam_name "SSC MTS", stage_name "Paper 1").
 - category for each section: one of MATHS, REASONING, ENGLISH, GK, COMPUTER, OTHER (OTHER for Hindi, General Science, subject papers, etc.).
 - has_sectional_timing true only if each section has its own fixed timer; then time_min per section must add up to total_duration_min. Otherwise time_min null.
 - neg_per_q is the marks deducted per wrong answer (0 if none). qualifying true if that section's marks do not count in the merit.
@@ -3273,17 +3287,33 @@ async function askGeminiForExamPattern(query, isFinalRound) {
     generationConfig: { responseMimeType: "application/json", temperature: 0.2 }
   });
 
-  let timer;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error('Gemini exam lookup timed out')), AI_LOOKUP_TIMEOUT_MS);
-  });
+  const startedAt = Date.now();
+  const prompt = buildAiExamLookupPrompt(query, isFinalRound);
+
+  const attempt = async (msLeft) => {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Gemini exam lookup timed out')), msLeft);
+    });
+    try {
+      const result = await Promise.race([model.generateContent(prompt), timeout]);
+      return JSON.parse(result.response.text());
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   try {
-    const result = await Promise.race([model.generateContent(buildAiExamLookupPrompt(query, isFinalRound)), timeout]);
-    const text = result.response.text();
-    return JSON.parse(text);
-  } finally {
-    clearTimeout(timer);
+    return await attempt(AI_LOOKUP_TIMEOUT_MS);
+  } catch (err) {
+    // Gemini's "high demand" 503 / 429 usually clears in a second or two:
+    // retry ONCE, only if enough of the time budget is left.
+    const message = String(err?.message || '');
+    const isBusy = /\b(503|429)\b|high demand|overloaded|unavailable/i.test(message);
+    const msLeft = AI_LOOKUP_TIMEOUT_MS - (Date.now() - startedAt) - 2000;
+    if (!isBusy || msLeft < 8000) throw err;
+    await new Promise(r => setTimeout(r, 2000));
+    return attempt(msLeft);
   }
 }
 
