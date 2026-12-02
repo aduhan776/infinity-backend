@@ -3594,7 +3594,9 @@ app.post('/api/exam-patterns/ai-lookup', requireAuth, rateLimitExamPatternAiLook
 
 const GEMINI_POOL_MODEL = "gemini-3.1-flash-lite";
 const POOL_META_TTL_MS = 5 * 60 * 1000;
-const MAX_QUESTIONS_PER_GEMINI_CALL = 15;
+// 25 = one Gemini call per 25-question batch from the frontend (fewer calls
+// matters a lot on the free tier's 15 requests/minute).
+const MAX_QUESTIONS_PER_GEMINI_CALL = 25;
 const GEMINI_PARALLEL_CALLS = 2;
 
 let poolMetaCache = { meta: null, loadedAt: 0, loading: null };
@@ -3832,6 +3834,52 @@ function isGeminiBusyError(err) {
   return /\b(503|429)\b|Service Unavailable|overloaded|high demand|unavailable/i.test(m);
 }
 
+// ----------------------------------------------------------------------
+// Gemini pacing. The free tier allows 15 requests per minute per project;
+// going over it returns 429 and burns retries. Every engine call waits for
+// a slot here so the whole server stays under the limit (default 12/min,
+// leaving room for the other Gemini features). Set GEMINI_MAX_RPM in the
+// environment to raise it after moving to the paid tier.
+// ----------------------------------------------------------------------
+const GEMINI_MAX_CALLS_PER_MINUTE = Math.max(1, Number(process.env.GEMINI_MAX_RPM) || 12);
+const geminiCallTimes = [];
+let geminiSlotQueue = Promise.resolve();
+const sleepMs = (ms) => new Promise(r => setTimeout(r, ms));
+
+function waitForGeminiSlot() {
+  const turn = geminiSlotQueue.then(async () => {
+    for (;;) {
+      const now = Date.now();
+      while (geminiCallTimes.length && now - geminiCallTimes[0] >= 60000) geminiCallTimes.shift();
+      if (geminiCallTimes.length < GEMINI_MAX_CALLS_PER_MINUTE) {
+        geminiCallTimes.push(now);
+        return;
+      }
+      await sleepMs(60000 - (now - geminiCallTimes[0]) + 100);
+    }
+  });
+  geminiSlotQueue = turn.catch(() => {});
+  return turn;
+}
+
+// How long to wait before retrying a failed Gemini call, or null = don't retry.
+//   429 per-minute quota -> Google's own "retry in Xs" (max 45s)
+//   429 per-day quota    -> no retry (waiting won't help)
+//   400 "User location is not supported" -> Google sometimes misreads our
+//        server's location for a single request; a retry usually passes.
+//   503 / overloaded     -> 3s
+function geminiRetryDelayMs(err) {
+  const m = String(err?.message || '');
+  if (/\b429\b|Too Many Requests|quota/i.test(m)) {
+    if (/per\s*day|PerDay/i.test(m)) return null;
+    const hinted = m.match(/retry in ([\d.]+)s/i);
+    return Math.min(45000, Math.ceil((hinted ? Number(hinted[1]) : 20) * 1000) + 1000);
+  }
+  if (/User location is not supported/i.test(m)) return 2500;
+  if (isGeminiBusyError(err)) return 3000;
+  return 1500;
+}
+
 // One Gemini call that must return JSON. 3 tries, each failure logged.
 async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, label = 'gemini' } = {}) {
   const model = genAI.getGenerativeModel({
@@ -3843,6 +3891,7 @@ async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, la
   for (let attempt = 1; attempt <= 3; attempt++) {
     let timer;
     try {
+      await waitForGeminiSlot();
       const timeout = new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
       });
@@ -3854,8 +3903,10 @@ async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, la
       return JSON.parse(sanitizeJsonEscapes(text.substring(start, end + 1)));
     } catch (err) {
       lastErr = err;
-      console.warn(`⚠️ ${label}: attempt ${attempt}/3 failed — ${err?.message || err}`);
-      if (attempt < 3) await new Promise(r => setTimeout(r, isGeminiBusyError(err) ? 3000 : 1500));
+      const delay = geminiRetryDelayMs(err);
+      console.warn(`⚠️ ${label}: attempt ${attempt}/3 failed — ${String(err?.message || err).slice(0, 220)}`);
+      if (delay === null) break;
+      if (attempt < 3) await sleepMs(delay);
     } finally {
       clearTimeout(timer);
     }
