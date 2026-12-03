@@ -4671,11 +4671,27 @@ app.post('/api/pool/match-topic', requireAuth, rateLimitMatchTopic, async (req, 
 // ----------------------------------------------------------------------
 // 🎯 ROUTE: SUBJECT + CHAPTER LIST (for pickers in the frontend)
 // GET /api/pool/taxonomy -> { subjects: [{ subject, group, poolEnabled,
-//   language, chapters: [{ id, topic, subtopic, levels }] }] }
+//   language, aliases: [search words], chapters: [{ id, topic, subtopic, levels }] }] }
 // ----------------------------------------------------------------------
+// Search words per subject for the frontend subject picker, built from
+// SUBJECT_SYNONYM_LIST so the picker and the topic matcher share one list.
+// A word that covers several subjects ("science", "gk") is given to each of them.
+function subjectSearchAliases(meta) {
+  const bySubject = new Map();
+  for (const [words, targets] of SUBJECT_SYNONYM_LIST) {
+    const list = targets[0] === '@GA' ? gaSubjects(meta) : targets;
+    for (const subject of list) {
+      if (!bySubject.has(subject)) bySubject.set(subject, []);
+      bySubject.get(subject).push(...words);
+    }
+  }
+  return bySubject;
+}
+
 app.get('/api/pool/taxonomy', requireAuth, async (req, res) => {
   try {
     const meta = await getPoolMeta();
+    const aliasMap = subjectSearchAliases(meta);
     const subjects = [...meta.subjects.values()]
       .sort((a, b) => a.sort_order - b.sort_order)
       .map(s => ({
@@ -4683,6 +4699,7 @@ app.get('/api/pool/taxonomy', requireAuth, async (req, res) => {
         group: s.subject_group,
         poolEnabled: s.pool_enabled,
         language: s.question_language,
+        aliases: [...new Set(aliasMap.get(s.subject) || [])],
         chapters: (meta.taxBySubject.get(s.subject) || [])
           .slice()
           .sort((a, b) => a.topic.localeCompare(b.topic) || a.sort_order - b.sort_order)
