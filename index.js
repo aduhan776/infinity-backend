@@ -4109,7 +4109,7 @@ async function generateAndSave({ entries, qType, meta, origin }) {
         if (recent.length) exclusionsByKey.set(it.entry.key, recent);
       }
       const prompt = buildPoolGenerationPrompt({ items, level: call.level, language: call.language, qType, exclusionsByKey });
-      return callGeminiJson(prompt, { temperature: 1.1, label: 'pool generation' });
+      return callGeminiJson(prompt, { temperature: 1.0, label: 'pool generation' }); // Gemini 3: Google recommends the default 1.0
     });
 
     const results = await runWithConcurrency(tasks, GEMINI_PARALLEL_CALLS);
@@ -4424,7 +4424,7 @@ app.post('/api/pool/get-questions', requireAuth, rateLimitGetQuestions, async (r
       const level = Number(body.level) === 2 ? 2 : 1;
       const levelBySubject = levelsForExamPattern(body.examPatternId, meta);
       const subtopicIds = (Array.isArray(body.subtopicIds) ? body.subtopicIds : [])
-        .map(n => parseInt(n)).filter(Number.isInteger).slice(0, 120);
+        .map(n => parseInt(n)).filter(Number.isInteger).slice(0, 600); // whole "GK" option = ~190 chapters
       const subjects = (Array.isArray(body.subjects) ? body.subjects : [])
         .map(String).filter(s => meta.subjects.has(s)).slice(0, 20);
       const built = buildPracticeGroups({ subtopicIds, subjects, level, levelBySubject, count, meta });
