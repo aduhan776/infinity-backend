@@ -4282,7 +4282,10 @@ async function buildMockGroups({ examPatternId, sectionKey, count, meta }) {
 }
 
 // Practice: chapter ids and/or whole subjects chosen by the student.
-function buildPracticeGroups({ subtopicIds, subjects, level, count, meta }) {
+// levelBySubject (optional): from the student's chosen exam, see
+// levelsForExamPattern. Subjects not in it use `level`.
+function buildPracticeGroups({ subtopicIds, subjects, level, levelBySubject, count, meta }) {
+  const levelFor = (subject) => levelBySubject?.get(subject) ?? level;
   const chosen = new Map();
   for (const id of subtopicIds) {
     const c = meta.taxById.get(id);
@@ -4290,15 +4293,34 @@ function buildPracticeGroups({ subtopicIds, subjects, level, count, meta }) {
   }
   for (const s of subjects) {
     for (const c of meta.taxBySubject.get(s) || []) {
-      if ((c.levels || []).includes(level)) chosen.set(c.id, c);
+      if ((c.levels || []).includes(levelFor(s))) chosen.set(c.id, c);
     }
   }
   if (!chosen.size) return { error: "No valid chapter selected." };
 
   // One group; every chosen chapter counts equally.
   return {
-    groups: [{ subject: null, level, chapters: [...chosen.values()], n: count }]
+    groups: [{ subject: null, level, levelBySubject, chapters: [...chosen.values()], n: count }]
   };
+}
+
+// Practice tests (Topic Wise / Customized / BrainFeed) can name the exam the
+// student is preparing for. Each subject then gets the level that exam's
+// syllabus uses for it (any section; the higher one if two sections differ).
+// Returns null when no exam is given or the exam has no syllabus rows yet —
+// the caller then falls back to level 1.
+function levelsForExamPattern(examPatternId, meta) {
+  if (!UUID_RE.test(String(examPatternId || ''))) return null;
+  const levels = new Map();
+  const prefix = `${examPatternId}:`;
+  for (const [key, rows] of meta.syllabusBySection) {
+    if (!key.startsWith(prefix)) continue;
+    for (const r of rows) {
+      const lvl = Number(r.level) === 2 ? 2 : 1;
+      levels.set(r.subject, Math.max(levels.get(r.subject) || 1, lvl));
+    }
+  }
+  return levels.size ? levels : null;
 }
 
 function groupsToPlan(groups, seenMap) {
@@ -4310,7 +4332,7 @@ function groupsToPlan(groups, seenMap) {
         chapter,
         direct: null,
         subject: chapter.subject,
-        level: chapterLevel(chapter, g.level),
+        level: chapterLevel(chapter, g.levelBySubject?.get(chapter.subject) ?? g.level),
         n
       });
     }
@@ -4355,8 +4377,11 @@ async function checkCreditGate(studentId, origin, count, qType) {
 //               revealAnswers?: boolean, excludeIds?: uuid[] }
 //   mock:     { source: 'mock', examPatternId, sectionKey }
 //             (for a choice group, sectionKey is the section the student chose)
-//   practice: { source: 'practice', subtopicIds?: int[], subjects?: string[], level?: 1|2 }
-//             or { source: 'practice', offSyllabus: { subject, text } }
+//   practice: { source: 'practice', subtopicIds?: int[], subjects?: string[], level?: 1|2,
+//               examPatternId?: uuid }
+//             or { source: 'practice', offSyllabus: { subject, text }, examPatternId?: uuid }
+//             examPatternId = the exam the student is preparing for; each
+//             subject then uses that exam's syllabus level (else `level`, default 1).
 // Response: { success, questions: [{ id, question, options, type, subject, topic, language }], meta }
 // ----------------------------------------------------------------------
 const rateLimitGetQuestions = createPerMinuteRateLimit('get-questions', 30);
@@ -4392,14 +4417,17 @@ app.post('/api/pool/get-questions', requireAuth, rateLimitGetQuestions, async (r
       if (!meta.subjects.has(subject)) return res.status(400).json({ success: false, error: "Choose a subject for this topic." });
       if (text.length < 2) return res.status(400).json({ success: false, error: "Topic missing." });
       console.log(`ℹ️ Off-syllabus topic requested: [${subject}] "${text}"`);
-      plan = [{ key: 'x1', chapter: null, direct: { text }, subject, level: body.level === 2 ? 2 : 1, n: count }];
+      const examLevels = levelsForExamPattern(body.examPatternId, meta);
+      const offLevel = examLevels?.get(subject) ?? (Number(body.level) === 2 ? 2 : 1);
+      plan = [{ key: 'x1', chapter: null, direct: { text }, subject, level: offLevel, n: count }];
     } else {
       const level = Number(body.level) === 2 ? 2 : 1;
+      const levelBySubject = levelsForExamPattern(body.examPatternId, meta);
       const subtopicIds = (Array.isArray(body.subtopicIds) ? body.subtopicIds : [])
         .map(n => parseInt(n)).filter(Number.isInteger).slice(0, 120);
       const subjects = (Array.isArray(body.subjects) ? body.subjects : [])
         .map(String).filter(s => meta.subjects.has(s)).slice(0, 20);
-      const built = buildPracticeGroups({ subtopicIds, subjects, level, count, meta });
+      const built = buildPracticeGroups({ subtopicIds, subjects, level, levelBySubject, count, meta });
       if (built.error) return res.status(400).json({ success: false, error: built.error });
       const chapterIds = built.groups.flatMap(g => g.chapters.map(c => c.id));
       const seenMap = await loadSeenMap(studentId, chapterIds, excludeIds);
