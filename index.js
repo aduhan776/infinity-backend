@@ -3584,7 +3584,10 @@ async function generateAndSave({ entries, qType, meta, origin }) {
         if (recent.length) exclusionsByKey.set(it.entry.key, recent);
       }
       const prompt = buildPoolGenerationPrompt({ items, level: call.level, language: call.language, qType, exclusionsByKey });
-      return callGeminiJson(prompt, { temperature: 1.0, label: 'pool generation' }); // Gemini 3: Google recommends the default 1.0
+      // Gemini 3: Google recommends temperature 1.0. 150s timeout: a full batch
+      // can take over a minute under load, and cutting it off at 60s only
+      // threw away the work and started the same call again.
+      return callGeminiJson(prompt, { temperature: 1.0, timeoutMs: 150000, label: 'pool generation' });
     });
 
     const results = await runWithConcurrency(tasks, GEMINI_PARALLEL_CALLS);
@@ -4044,7 +4047,9 @@ CHAPTER LIST (id | subject > topic > chapter):
 ${list}`;
 
   try {
-    const parsed = await callGeminiJson(prompt, { temperature: 0, timeoutMs: 20000, label: 'match-topic AI' });
+    // temperature 1.0: Gemini 3 can loop/stall below 1.0 (Google's guidance),
+    // which showed up here as repeated 20s timeouts.
+    const parsed = await callGeminiJson(prompt, { temperature: 1.0, timeoutMs: 30000, label: 'match-topic AI' });
     const valid = new Set(candidates.map(c => c.id));
     const ids = [...new Set((Array.isArray(parsed?.ids) ? parsed.ids : []).map(n => parseInt(n)).filter(n => valid.has(n)))].slice(0, 3);
     if (matchAiCache.size > 2000) matchAiCache.delete(matchAiCache.keys().next().value);
