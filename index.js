@@ -3079,6 +3079,37 @@ const GEMINI_POOL_THINKING = (() => {
   return null;
 })();
 console.log(`🧠 Pool generation thinking level: ${GEMINI_POOL_THINKING || 'default (no thinkingConfig sent)'}`);
+// Optional separate model for "hard" subjects during pool generation only.
+//   GEMINI_POOL_MODEL_HARD     model id (passed through as-is). Unset/empty →
+//                              hard subjects use GEMINI_POOL_MODEL like everything else.
+//   GEMINI_POOL_HARD_SUBJECTS  comma list of taxonomy subject names (case-insensitive),
+//                              default "Reasoning,Mathematics".
+//   GEMINI_POOL_THINKING_HARD  minimal|low|medium|high for hard calls only.
+//                              Unset/invalid → no thinkingConfig sent for hard calls.
+const GEMINI_POOL_MODEL_HARD = String(process.env.GEMINI_POOL_MODEL_HARD || '').trim() || null;
+const GEMINI_POOL_HARD_SUBJECTS = new Set(
+  String(process.env.GEMINI_POOL_HARD_SUBJECTS || 'Reasoning,Mathematics')
+    .split(',')
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean)
+);
+const GEMINI_POOL_THINKING_HARD = (() => {
+  const raw = String(process.env.GEMINI_POOL_THINKING_HARD || '').trim().toLowerCase();
+  if (!raw) return null;
+  if (GEMINI_THINKING_LEVELS.includes(raw)) return raw;
+  console.warn(`⚠️ GEMINI_POOL_THINKING_HARD="${raw}" is not one of ${GEMINI_THINKING_LEVELS.join('|')} — ignoring it.`);
+  return null;
+})();
+if (GEMINI_POOL_MODEL_HARD) {
+  console.log(`🧠 Pool generation hard-subject model: ${GEMINI_POOL_MODEL_HARD} for [${[...GEMINI_POOL_HARD_SUBJECTS].join(', ')}], thinking level: ${GEMINI_POOL_THINKING_HARD || 'default (no thinkingConfig sent)'}`);
+} else {
+  console.log(`🧠 Pool generation hard-subject model: off (GEMINI_POOL_MODEL_HARD unset — all subjects use ${GEMINI_POOL_MODEL})`);
+}
+// 'hard' only when a hard model is configured AND the subject is in the list.
+function poolGenerationTier(subject) {
+  if (!GEMINI_POOL_MODEL_HARD) return 'normal';
+  return GEMINI_POOL_HARD_SUBJECTS.has(String(subject || '').trim().toLowerCase()) ? 'hard' : 'normal';
+}
 const POOL_META_TTL_MS = 5 * 60 * 1000;
 // 25 = one Gemini call per 25-question batch from the frontend (fewer calls
 // matters a lot on the free tier's 15 requests/minute).
@@ -3368,14 +3399,14 @@ function geminiRetryDelayMs(err) {
 
 // One line of token usage per Gemini reply (parsed or not). Counts only — never
 // prompt or question text. Missing fields print 0; never throws.
-function logGeminiUsage(label, thinkingLevel, result, parsed, parseFailed = false) {
+function logGeminiUsage(label, modelName, thinkingLevel, result, parsed, parseFailed = false) {
   try {
     const u = result?.response?.usageMetadata || {};
     const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
     const tail = parseFailed
       ? ' parse=failed'
       : (Array.isArray(parsed?.questions) ? ` questions=${parsed.questions.length}` : '');
-    console.log(`🧮 [${label}] thinking=${thinkingLevel || 'default'} prompt=${n(u.promptTokenCount)} output=${n(u.candidatesTokenCount)} thoughts=${n(u.thoughtsTokenCount)} total=${n(u.totalTokenCount)}${tail}`);
+    console.log(`🧮 [${label}] model=${modelName} thinking=${thinkingLevel || 'default'} prompt=${n(u.promptTokenCount)} output=${n(u.candidatesTokenCount)} thoughts=${n(u.thoughtsTokenCount)} total=${n(u.totalTokenCount)}${tail}`);
   } catch { /* logging must never break generation */ }
 }
 
@@ -3446,7 +3477,7 @@ const POOL_SUBJECTIVE_RESPONSE_SCHEMA = {
 };
 
 // One Gemini call that must return JSON. 3 tries, each failure logged.
-async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, label = 'gemini', thinkingLevel = null, responseSchema = null } = {}) {
+async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, label = 'gemini', thinkingLevel = null, responseSchema = null, model: modelName = GEMINI_POOL_MODEL } = {}) {
   const generationConfig = { responseMimeType: "application/json", temperature };
   // Structured output: only added when given (pool generation), so other calls are unchanged.
   if (responseSchema) generationConfig.responseSchema = responseSchema;
@@ -3454,7 +3485,7 @@ async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, la
   // (The legacy SDK's types don't list thinkingConfig, but it JSON-serialises
   // generationConfig as-is, so the field reaches the API.)
   if (thinkingLevel) generationConfig.thinkingConfig = { thinkingLevel };
-  const model = genAI.getGenerativeModel({ model: GEMINI_POOL_MODEL, generationConfig });
+  const model = genAI.getGenerativeModel({ model: modelName, generationConfig });
 
   let lastErr;
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -3474,7 +3505,7 @@ async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, la
       } catch (e) {
         parseErr = e;
       }
-      logGeminiUsage(label, thinkingLevel, result, parseErr ? null : parsed, !!parseErr);
+      logGeminiUsage(label, modelName, thinkingLevel, result, parseErr ? null : parsed, !!parseErr);
       if (parseErr) throw parseErr;
       return parsed;
     } catch (err) {
@@ -3629,12 +3660,16 @@ async function generateAndSave({ entries, qType, meta, origin }) {
       .filter(m => m.need > 0);
     if (!missing.length) break;
 
-    // Group by (language, level), then cut into calls of <= 15 questions.
+    // Group by (language, level, tier), then cut into calls of
+    // <= MAX_QUESTIONS_PER_GEMINI_CALL questions. tier is 'hard' only when
+    // GEMINI_POOL_MODEL_HARD is set, so with it unset grouping is unchanged
+    // and one call never mixes hard and normal subjects.
     const groups = new Map();
     for (const m of missing) {
       const lang = meta.subjects.get(m.entry.subject)?.question_language === 'hi' ? 'hi' : 'en';
-      const gk = `${lang}|${m.entry.level}`;
-      if (!groups.has(gk)) groups.set(gk, { language: lang, level: m.entry.level, items: [] });
+      const tier = poolGenerationTier(m.entry.subject);
+      const gk = `${lang}|${m.entry.level}|${tier}`;
+      if (!groups.has(gk)) groups.set(gk, { language: lang, level: m.entry.level, tier, items: [] });
       groups.get(gk).items.push(m);
     }
 
@@ -3689,7 +3724,17 @@ async function generateAndSave({ entries, qType, meta, origin }) {
       // can take over a minute under load, and cutting it off at 60s only
       // threw away the work and started the same call again.
       const responseSchema = qType === 'Subjective' ? POOL_SUBJECTIVE_RESPONSE_SCHEMA : POOL_MCQ_RESPONSE_SCHEMA;
-      return callGeminiJson(prompt, { temperature: 1.0, timeoutMs: 150000, label: 'pool generation', thinkingLevel: GEMINI_POOL_THINKING, responseSchema });
+      // Hard tier: its own model + thinking level; same prompt/schema/timeout/retries.
+      // No fallback to the normal model if all attempts fail.
+      const isHard = call.tier === 'hard';
+      return callGeminiJson(prompt, {
+        temperature: 1.0,
+        timeoutMs: 150000,
+        label: 'pool generation',
+        thinkingLevel: isHard ? GEMINI_POOL_THINKING_HARD : GEMINI_POOL_THINKING,
+        responseSchema,
+        model: isHard ? GEMINI_POOL_MODEL_HARD : GEMINI_POOL_MODEL
+      });
     });
 
     const results = await runWithConcurrency(tasks, GEMINI_PARALLEL_CALLS);
