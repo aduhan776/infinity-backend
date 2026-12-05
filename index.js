@@ -546,7 +546,7 @@ function wordOverlapRatio(wordsA, wordsB) {
   return union === 0 ? 0 : overlap / union;
 }
 
-const SIMILARITY_THRESHOLD = 0.75; // tune this later if it's too strict/loose in practice
+const SIMILARITY_THRESHOLD = 0.80; // tune this later if it's too strict/loose in practice
 
 // ======================================================================
 // 🧮 SAFETY-NET LATEX NORMALIZER
