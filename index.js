@@ -1,7 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
-import { GoogleGenerativeAI } from '@google/generative-ai';
+import { GoogleGenerativeAI, SchemaType } from '@google/generative-ai';
 import { createClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
 
@@ -3379,9 +3379,77 @@ function logGeminiUsage(label, thinkingLevel, result, parsed, parseFailed = fals
   } catch { /* logging must never break generation */ }
 }
 
+// Parse a Gemini JSON reply. Tries the whole text first; if that fails, slices
+// from whichever of '{' / '[' comes first to the last matching '}' / ']'
+// (handles ```json fences and stray prose). A bare array — Gemini sometimes
+// drops the {"questions": ...} wrapper — is returned as { questions: [...] }.
+// Throws if nothing parses.
+function parseGeminiJsonText(text) {
+  const raw = String(text ?? '');
+  let parsed;
+  try {
+    parsed = JSON.parse(sanitizeJsonEscapes(raw.trim()));
+  } catch {
+    const brace = raw.indexOf('{');
+    const bracket = raw.indexOf('[');
+    let start;
+    if (brace === -1) start = bracket;
+    else if (bracket === -1) start = brace;
+    else start = Math.min(brace, bracket);
+    if (start === -1) throw new Error("Invalid AI response structure.");
+    const end = raw.lastIndexOf(raw[start] === '{' ? '}' : ']');
+    if (end <= start) throw new Error("Invalid AI response structure.");
+    parsed = JSON.parse(sanitizeJsonEscapes(raw.substring(start, end + 1)));
+  }
+  if (Array.isArray(parsed)) return { questions: parsed };
+  return parsed;
+}
+
+// Structured-output schemas for pool generation (match buildPoolGenerationPrompt).
+const POOL_MCQ_RESPONSE_SCHEMA = {
+  type: SchemaType.OBJECT,
+  properties: {
+    questions: {
+      type: SchemaType.ARRAY,
+      items: {
+        type: SchemaType.OBJECT,
+        properties: {
+          key: { type: SchemaType.STRING },
+          question: { type: SchemaType.STRING },
+          options: { type: SchemaType.ARRAY, items: { type: SchemaType.STRING }, minItems: 4, maxItems: 4 },
+          correctOptionIndex: { type: SchemaType.INTEGER },
+          explanation: { type: SchemaType.STRING }
+        },
+        required: ['key', 'question', 'options', 'correctOptionIndex', 'explanation']
+      }
+    }
+  },
+  required: ['questions']
+};
+const POOL_SUBJECTIVE_RESPONSE_SCHEMA = {
+  type: SchemaType.OBJECT,
+  properties: {
+    questions: {
+      type: SchemaType.ARRAY,
+      items: {
+        type: SchemaType.OBJECT,
+        properties: {
+          key: { type: SchemaType.STRING },
+          question: { type: SchemaType.STRING },
+          explanation: { type: SchemaType.STRING }
+        },
+        required: ['key', 'question', 'explanation']
+      }
+    }
+  },
+  required: ['questions']
+};
+
 // One Gemini call that must return JSON. 3 tries, each failure logged.
-async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, label = 'gemini', thinkingLevel = null } = {}) {
+async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, label = 'gemini', thinkingLevel = null, responseSchema = null } = {}) {
   const generationConfig = { responseMimeType: "application/json", temperature };
+  // Structured output: only added when given (pool generation), so other calls are unchanged.
+  if (responseSchema) generationConfig.responseSchema = responseSchema;
   // Only added when set, so calls without it send exactly the same request as before.
   // (The legacy SDK's types don't list thinkingConfig, but it JSON-serialises
   // generationConfig as-is, so the field reaches the API.)
@@ -3402,11 +3470,7 @@ async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, la
       // rethrown to the retry logic below exactly as before.
       let parsed, parseErr = null;
       try {
-        const text = result.response.text();
-        const start = text.indexOf('{');
-        const end = text.lastIndexOf('}');
-        if (start === -1 || end === -1) throw new Error("Invalid AI response structure.");
-        parsed = JSON.parse(sanitizeJsonEscapes(text.substring(start, end + 1)));
+        parsed = parseGeminiJsonText(result.response.text());
       } catch (e) {
         parseErr = e;
       }
@@ -3624,7 +3688,8 @@ async function generateAndSave({ entries, qType, meta, origin }) {
       // Gemini 3: Google recommends temperature 1.0. 150s timeout: a full batch
       // can take over a minute under load, and cutting it off at 60s only
       // threw away the work and started the same call again.
-      return callGeminiJson(prompt, { temperature: 1.0, timeoutMs: 150000, label: 'pool generation', thinkingLevel: GEMINI_POOL_THINKING });
+      const responseSchema = qType === 'Subjective' ? POOL_SUBJECTIVE_RESPONSE_SCHEMA : POOL_MCQ_RESPONSE_SCHEMA;
+      return callGeminiJson(prompt, { temperature: 1.0, timeoutMs: 150000, label: 'pool generation', thinkingLevel: GEMINI_POOL_THINKING, responseSchema });
     });
 
     const results = await runWithConcurrency(tasks, GEMINI_PARALLEL_CALLS);
