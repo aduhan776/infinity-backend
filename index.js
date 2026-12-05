@@ -3068,6 +3068,17 @@ app.post('/api/exam-patterns/ai-lookup', requireAuth, rateLimitExamPatternAiLook
 // ======================================================================
 
 const GEMINI_POOL_MODEL = "gemini-3.1-flash-lite";
+// Optional thinking level for pool generation only (env GEMINI_POOL_THINKING:
+// minimal | low | medium | high). Unset/invalid → no thinkingConfig is sent.
+const GEMINI_THINKING_LEVELS = ['minimal', 'low', 'medium', 'high'];
+const GEMINI_POOL_THINKING = (() => {
+  const raw = String(process.env.GEMINI_POOL_THINKING || '').trim().toLowerCase();
+  if (!raw) return null;
+  if (GEMINI_THINKING_LEVELS.includes(raw)) return raw;
+  console.warn(`⚠️ GEMINI_POOL_THINKING="${raw}" is not one of ${GEMINI_THINKING_LEVELS.join('|')} — ignoring it.`);
+  return null;
+})();
+console.log(`🧠 Pool generation thinking level: ${GEMINI_POOL_THINKING || 'default (no thinkingConfig sent)'}`);
 const POOL_META_TTL_MS = 5 * 60 * 1000;
 // 25 = one Gemini call per 25-question batch from the frontend (fewer calls
 // matters a lot on the free tier's 15 requests/minute).
@@ -3355,12 +3366,27 @@ function geminiRetryDelayMs(err) {
   return 1500;
 }
 
+// One line of token usage per Gemini reply (parsed or not). Counts only — never
+// prompt or question text. Missing fields print 0; never throws.
+function logGeminiUsage(label, thinkingLevel, result, parsed, parseFailed = false) {
+  try {
+    const u = result?.response?.usageMetadata || {};
+    const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+    const tail = parseFailed
+      ? ' parse=failed'
+      : (Array.isArray(parsed?.questions) ? ` questions=${parsed.questions.length}` : '');
+    console.log(`🧮 [${label}] thinking=${thinkingLevel || 'default'} prompt=${n(u.promptTokenCount)} output=${n(u.candidatesTokenCount)} thoughts=${n(u.thoughtsTokenCount)} total=${n(u.totalTokenCount)}${tail}`);
+  } catch { /* logging must never break generation */ }
+}
+
 // One Gemini call that must return JSON. 3 tries, each failure logged.
-async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, label = 'gemini' } = {}) {
-  const model = genAI.getGenerativeModel({
-    model: GEMINI_POOL_MODEL,
-    generationConfig: { responseMimeType: "application/json", temperature }
-  });
+async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, label = 'gemini', thinkingLevel = null } = {}) {
+  const generationConfig = { responseMimeType: "application/json", temperature };
+  // Only added when set, so calls without it send exactly the same request as before.
+  // (The legacy SDK's types don't list thinkingConfig, but it JSON-serialises
+  // generationConfig as-is, so the field reaches the API.)
+  if (thinkingLevel) generationConfig.thinkingConfig = { thinkingLevel };
+  const model = genAI.getGenerativeModel({ model: GEMINI_POOL_MODEL, generationConfig });
 
   let lastErr;
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -3371,11 +3397,22 @@ async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, la
         timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
       });
       const result = await Promise.race([model.generateContent(prompt), timeout]);
-      const text = result.response.text();
-      const start = text.indexOf('{');
-      const end = text.lastIndexOf('}');
-      if (start === -1 || end === -1) throw new Error("Invalid AI response structure.");
-      return JSON.parse(sanitizeJsonEscapes(text.substring(start, end + 1)));
+      // Parse inside its own try so token usage is logged even when the reply
+      // can't be parsed (those tokens are still billed); the error is then
+      // rethrown to the retry logic below exactly as before.
+      let parsed, parseErr = null;
+      try {
+        const text = result.response.text();
+        const start = text.indexOf('{');
+        const end = text.lastIndexOf('}');
+        if (start === -1 || end === -1) throw new Error("Invalid AI response structure.");
+        parsed = JSON.parse(sanitizeJsonEscapes(text.substring(start, end + 1)));
+      } catch (e) {
+        parseErr = e;
+      }
+      logGeminiUsage(label, thinkingLevel, result, parseErr ? null : parsed, !!parseErr);
+      if (parseErr) throw parseErr;
+      return parsed;
     } catch (err) {
       lastErr = err;
       const delay = geminiRetryDelayMs(err);
@@ -3587,7 +3624,7 @@ async function generateAndSave({ entries, qType, meta, origin }) {
       // Gemini 3: Google recommends temperature 1.0. 150s timeout: a full batch
       // can take over a minute under load, and cutting it off at 60s only
       // threw away the work and started the same call again.
-      return callGeminiJson(prompt, { temperature: 1.0, timeoutMs: 150000, label: 'pool generation' });
+      return callGeminiJson(prompt, { temperature: 1.0, timeoutMs: 150000, label: 'pool generation', thinkingLevel: GEMINI_POOL_THINKING });
     });
 
     const results = await runWithConcurrency(tasks, GEMINI_PARALLEL_CALLS);
