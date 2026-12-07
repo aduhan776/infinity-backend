@@ -50,6 +50,50 @@ const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 //      since RLS can only block/allow whole rows, not individual columns.
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);
 
+// 💎 NEUX WALLET
+// Every paid feature spends from one balance: public.wallets.neux_balance.
+// (profiles.brainfeed_credits / profiles.ai_labs_credits are legacy and are
+// no longer read or written.) Spending goes through the spend_neux RPC,
+// which is atomic and writes the credit_transactions ledger row itself.
+const NEUX_PER_BRAINFEED_SESSION = 15;
+const NEUX_PER_OBJECTIVE_QUESTION = 1;
+const NEUX_PER_SUBJECTIVE_QUESTION = 2;
+
+// Current NEUX balance. A user with no wallet row has 0.
+async function getNeuxBalance(userId) {
+  const { data, error } = await supabase
+    .from('wallets')
+    .select('neux_balance')
+    .eq('user_id', userId)
+    .maybeSingle();
+  if (error) throw error;
+  return data?.neux_balance || 0;
+}
+
+// Charges `amount` NEUX via spend_neux.
+//   → { ok: true, balance }                                   charged (or, with once=true, already charged before)
+//   → { ok: false, reason: 'INSUFFICIENT_NEUX'|'NO_WALLET', balance }
+// Any other failure is thrown.
+async function spendNeux({ userId, amount, feature, reference, label, once }) {
+  const { data, error } = await supabase.rpc('spend_neux', {
+    p_user: userId,
+    p_amount: amount,
+    p_feature: feature,
+    p_reference: reference,
+    p_label: label,
+    p_once: !!once
+  });
+  if (error) {
+    const msg = error.message || '';
+    const reason = msg.includes('INSUFFICIENT_NEUX') ? 'INSUFFICIENT_NEUX'
+      : msg.includes('NO_WALLET') ? 'NO_WALLET'
+      : null;
+    if (!reason) throw error;
+    return { ok: false, reason, balance: await getNeuxBalance(userId) };
+  }
+  return { ok: true, balance: Number(data) || 0 };
+}
+
 // 🛡️ AUTH VERIFICATION MIDDLEWARE
 // This replaces trusting a client-sent `studentId` in the request body.
 // Frontend must send: Authorization: Bearer <supabase_session_access_token>
@@ -794,7 +838,7 @@ app.post('/api/pool/toggle-save', requireAuth, async (req, res) => {
 });
 
 // ======================================================================
-// 🎯 ROUTE (NEW): DEDUCT A BRAINFEED CREDIT (called at load time, not at
+// 🎯 ROUTE (NEW): CHARGE NEUX FOR A BRAINFEED SESSION (called at load time, not at
 // completion). Called once when a fresh 15-question batch loads, and
 // again if the student uses "Load More" (max 2 calls per user-facing
 // session, since Load More is capped at one use). Deducting at load time
@@ -824,40 +868,27 @@ app.post('/api/brainfeed/deduct-credit', requireAuth, async (req, res) => {
     }
 
     const sessionLabel = buildBrainfeedSessionLabel(exam, subjectSection, subject);
+    const amount = NEUX_PER_BRAINFEED_SESSION;
 
-    const { data: profile, error: profileReadErr } = await supabase
-      .from('profiles')
-      .select('brainfeed_credits')
-      .eq('id', studentId)
-      .single();
+    // once = false: Load More legitimately charges a second time with the
+    // same sessionUUID as reference.
+    const result = await spendNeux({
+      userId: studentId,
+      amount,
+      feature: 'brainfeed',
+      reference: sessionUUID,
+      label: sessionLabel,
+      once: false
+    });
 
-    if (profileReadErr) throw profileReadErr;
+    // The questions were already delivered, so a failed charge is logged,
+    // not returned as an error.
+    if (!result.ok) {
+      console.warn(`⚠️ NEUX charge skipped: user=${studentId} feature=brainfeed amount=${amount} reason=${result.reason}`);
+      return res.json({ success: true, neuxBalance: result.balance, charged: 0 });
+    }
 
-    const oldCredits = profile?.brainfeed_credits || 0;
-    const newCredits = oldCredits - 1; // tracked only — not enforced/blocked yet, can go negative for now
-
-    const { error: ledgerErr } = await supabase
-      .from('credit_transactions')
-      .insert({
-        user_id: studentId,
-        feature: 'brainfeed',
-        type: 'consumption',
-        amount: -1,
-        balance_after: newCredits,
-        reference: sessionUUID,
-        session_label: sessionLabel
-      });
-
-    if (ledgerErr) throw ledgerErr;
-
-    const { error: profileUpdateErr } = await supabase
-      .from('profiles')
-      .update({ brainfeed_credits: newCredits })
-      .eq('id', studentId);
-
-    if (profileUpdateErr) throw profileUpdateErr;
-
-    res.json({ success: true, updatedBrainfeedCredits: newCredits });
+    res.json({ success: true, neuxBalance: result.balance, charged: amount });
 
   } catch (error) {
     console.error("❌ Deduct BrainFeed Credit Error:", error);
@@ -1298,19 +1329,9 @@ app.get('/api/credits', requireAuth, async (req, res) => {
   try {
     const studentId = req.verifiedUserId; // ✅ server-verified
 
-    const { data: profile, error } = await supabase
-      .from('profiles')
-      .select('brainfeed_credits, ai_labs_credits')
-      .eq('id', studentId)
-      .single();
+    const neuxBalance = await getNeuxBalance(studentId);
 
-    if (error) throw error;
-
-    res.json({
-      success: true,
-      brainfeedCredits: profile?.brainfeed_credits || 0,
-      aiLabsCredits: profile?.ai_labs_credits || 0
-    });
+    res.json({ success: true, neuxBalance });
 
   } catch (error) {
     console.error("❌ Credits Fetch Error:", error);
@@ -1331,17 +1352,9 @@ app.post('/api/ailabs/check-credits', requireAuth, async (req, res) => {
     const studentId = req.verifiedUserId; // ✅ server-verified
     const objCount = Number(req.body?.objectiveCount) || 0;
     const subCount = Number(req.body?.subjectiveCount) || 0;
-    const required = (objCount * 1) + (subCount * 2);
+    const required = (objCount * NEUX_PER_OBJECTIVE_QUESTION) + (subCount * NEUX_PER_SUBJECTIVE_QUESTION);
 
-    const { data: profile, error } = await supabase
-      .from('profiles')
-      .select('ai_labs_credits')
-      .eq('id', studentId)
-      .single();
-
-    if (error) throw error;
-
-    const available = profile?.ai_labs_credits || 0;
+    const available = await getNeuxBalance(studentId);
 
     res.json({
       success: true,
@@ -1358,11 +1371,11 @@ app.post('/api/ailabs/check-credits', requireAuth, async (req, res) => {
 
 // ======================================================================
 // 🎯 ROUTE (NEW): DEDUCT AI LABS CREDITS
-// AI Labs bills per QUESTION (BrainFeed bills per 15-question session —
-// different units, separate balance columns, so the two never interfere).
-//   1 Objective question  = 1 credit
-//   1 Subjective question = 2 credits  (generation + image evaluation +
-//                                       feedback costs roughly double)
+// AI Labs bills per QUESTION from the shared NEUX wallet (BrainFeed bills
+// NEUX_PER_BRAINFEED_SESSION per 15-question session from the same wallet).
+//   1 Objective question  = NEUX_PER_OBJECTIVE_QUESTION  (1 NEUX)
+//   1 Subjective question = NEUX_PER_SUBJECTIVE_QUESTION (2 NEUX) (generation +
+//                           image evaluation + feedback costs roughly double)
 // Called only AFTER a generation run fully succeeds, so a failed or
 // partially-failed run never costs the student anything. The counts come
 // from the questions that were actually produced, not what was requested.
@@ -1382,41 +1395,26 @@ app.post('/api/ailabs/deduct-credit', requireAuth, async (req, res) => {
       return res.status(400).json({ success: false, error: "Nothing was generated — nothing to charge for." });
     }
 
-    const totalCost = (objCount * 1) + (subCount * 2);
+    const totalCost = (objCount * NEUX_PER_OBJECTIVE_QUESTION) + (subCount * NEUX_PER_SUBJECTIVE_QUESTION);
 
-    const { data: profile, error: profileReadErr } = await supabase
-      .from('profiles')
-      .select('ai_labs_credits')
-      .eq('id', studentId)
-      .single();
+    // once = true: a retried call for the same testId must never double-charge.
+    const result = await spendNeux({
+      userId: studentId,
+      amount: totalCost,
+      feature: 'ai_labs',
+      reference: testId,
+      label: testTitle || 'AI Labs Test',
+      once: true
+    });
 
-    if (profileReadErr) throw profileReadErr;
+    // The questions were already delivered, so a failed charge is logged,
+    // not returned as an error.
+    if (!result.ok) {
+      console.warn(`⚠️ NEUX charge skipped: user=${studentId} feature=ai_labs amount=${totalCost} reason=${result.reason}`);
+      return res.json({ success: true, neuxBalance: result.balance, charged: 0 });
+    }
 
-    const oldCredits = profile?.ai_labs_credits || 0;
-    const newCredits = oldCredits - totalCost; // tracked only — not enforced/blocked yet
-
-    const { error: ledgerErr } = await supabase
-      .from('credit_transactions')
-      .insert({
-        user_id: studentId,
-        feature: 'ai_labs',
-        type: 'consumption',
-        amount: -totalCost,
-        balance_after: newCredits,
-        reference: testId,
-        session_label: testTitle || 'AI Labs Test'
-      });
-
-    if (ledgerErr) throw ledgerErr;
-
-    const { error: profileUpdateErr } = await supabase
-      .from('profiles')
-      .update({ ai_labs_credits: newCredits })
-      .eq('id', studentId);
-
-    if (profileUpdateErr) throw profileUpdateErr;
-
-    res.json({ success: true, updatedAiLabsCredits: newCredits, charged: totalCost });
+    res.json({ success: true, neuxBalance: result.balance, charged: totalCost });
 
   } catch (error) {
     console.error("❌ Deduct AI Labs Credit Error:", error);
@@ -1738,7 +1736,7 @@ app.delete('/api/tests/history/:attemptId', requireAuth, async (req, res) => {
 });
 
 // ======================================================================
-// 🎯 ROUTE (NEW): BRAINFEED HISTORY — list past sessions + current credits
+// 🎯 ROUTE (NEW): BRAINFEED HISTORY — list past sessions + current NEUX balance
 // Used by the "Revise Previous Sessions" card. Returns lightweight
 // metadata only (no question content) so the list loads fast; full
 // question data is fetched separately when the user opens a specific
@@ -1757,13 +1755,7 @@ app.get('/api/brainfeed/history', requireAuth, async (req, res) => {
 
     if (sessionsErr) throw sessionsErr;
 
-    const { data: profile, error: profileErr } = await supabase
-      .from('profiles')
-      .select('brainfeed_credits')
-      .eq('id', studentId)
-      .single();
-
-    if (profileErr) throw profileErr;
+    const neuxBalance = await getNeuxBalance(studentId);
 
     const formattedSessions = (sessions || []).map(s => ({
       id: s.id,
@@ -1780,7 +1772,7 @@ app.get('/api/brainfeed/history', requireAuth, async (req, res) => {
     res.json({
       success: true,
       sessions: formattedSessions,
-      brainfeedCredits: profile?.brainfeed_credits || 0
+      neuxBalance
     });
 
   } catch (error) {
@@ -2534,8 +2526,8 @@ app.get('/api/exam-patterns/search', requireAuth, rateLimitExamPatternSearch, as
 // ----------------------------------------------------------------------
 // 🎯 ROUTE: ONE EXAM PATTERN + WHAT IT WILL COST THIS STUDENT
 // GET /api/exam-patterns/:id
-// Phase 1 presets are Objective-only, so the cost is 1 AI Labs credit per
-// question. This number is only for showing up front — build-test still
+// Phase 1 presets are Objective-only, so the cost is NEUX_PER_OBJECTIVE_QUESTION
+// NEUX per question. This number is only for showing up front — build-test still
 // enforces the real balance server-side on every batch.
 // ----------------------------------------------------------------------
 app.get('/api/exam-patterns/:id', requireAuth, async (req, res) => {
@@ -2549,15 +2541,11 @@ app.get('/api/exam-patterns/:id', requireAuth, async (req, res) => {
     const row = index.byId.get(id);
     if (!row) return res.status(404).json({ success: false, error: "Exam pattern not found." });
 
-    const { data: profile, error: profileErr } = await supabase
-      .from('profiles')
-      .select('ai_labs_credits')
-      .eq('id', req.verifiedUserId) // ✅ server-verified
-      .single();
-    if (profileErr) throw profileErr;
+    const available = await getNeuxBalance(req.verifiedUserId); // ✅ server-verified
 
-    const required = Number(row.total_questions) || 0;
-    const available = profile?.ai_labs_credits || 0;
+    // Exam patterns carry no per-section question type (all presets are
+    // Objective), so every question is priced as Objective.
+    const required = (Number(row.total_questions) || 0) * NEUX_PER_OBJECTIVE_QUESTION;
 
     res.json({
       success: true,
@@ -3973,24 +3961,18 @@ function groupsToPlan(groups, seenMap) {
 
 // Same credit rule as build-test.
 async function checkCreditGate(studentId, origin, count, qType) {
-  const { data: creditProfile, error } = await supabase
-    .from('profiles')
-    .select('brainfeed_credits, ai_labs_credits')
-    .eq('id', studentId)
-    .single();
-  if (error) throw error;
+  const available = await getNeuxBalance(studentId);
 
   if (origin === 'brainfeed') {
-    const available = creditProfile?.brainfeed_credits || 0;
-    if (available < 1) {
-      return { success: false, insufficientCredits: true, feature: 'brainfeed', available, required: 1, error: "You're out of BrainFeed sessions. Add more to keep practising." };
+    const required = NEUX_PER_BRAINFEED_SESSION;
+    if (available < required) {
+      return { success: false, insufficientCredits: true, feature: 'brainfeed', available, required, error: `You need ${required} NEUX for a BrainFeed session — you have ${available}.` };
     }
     return null;
   }
-  const available = creditProfile?.ai_labs_credits || 0;
-  const required = count * (qType === 'Subjective' ? 2 : 1);
+  const required = count * (qType === 'Subjective' ? NEUX_PER_SUBJECTIVE_QUESTION : NEUX_PER_OBJECTIVE_QUESTION);
   if (available < required) {
-    return { success: false, insufficientCredits: true, feature: 'ai_labs', available, required, error: "You don't have enough question credits in AI Labs for this test." };
+    return { success: false, insufficientCredits: true, feature: 'ai_labs', available, required, error: `You need ${required} NEUX for this AI Labs test — you have ${available}.` };
   }
   return null;
 }
