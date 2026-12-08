@@ -33,7 +33,13 @@ app.use(cors({
 }));
 
 // Reduced payload window safely from 50mb to 15mb to prevent malicious DoS memory utilization overheads
-app.use(express.json({ limit: '15mb' }));
+app.use(express.json({
+  limit: '15mb',
+  // Razorpay signs the exact raw bytes of its webhook body, so keep them for that one route.
+  verify: (req, _res, buf) => {
+    if (req.originalUrl && req.originalUrl.startsWith('/api/payments/webhook')) req.rawBody = Buffer.from(buf);
+  }
+}));
 app.use(express.urlencoded({ limit: '15mb', extended: true }));
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
@@ -1360,6 +1366,242 @@ app.get('/api/credits', requireAuth, async (req, res) => {
   } catch (error) {
     console.error("❌ Credits Fetch Error:", error);
     res.status(500).json({ success: false, error: error.message || "Failed to fetch credits." });
+  }
+});
+
+// ======================================================================
+// 💳 RAZORPAY — BUY NEUX (website only; the app stays consumption-only)
+// Env: RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET (API keys) and
+//      RAZORPAY_WEBHOOK_SECRET (set when the webhook is added in Razorpay).
+// Flow: create-order (price always from credit_packs, never from the browser)
+//       → Razorpay Checkout in the browser → verify (signature) → NEUX added.
+//       The webhook is the backup if the browser never comes back.
+//       credit_payment() adds NEUX exactly once per order, so verify +
+//       webhook (or a repeated webhook) can never double-credit.
+// ======================================================================
+const RAZORPAY_KEY_ID = String(process.env.RAZORPAY_KEY_ID || '').trim();
+const RAZORPAY_KEY_SECRET = String(process.env.RAZORPAY_KEY_SECRET || '').trim();
+const RAZORPAY_WEBHOOK_SECRET = String(process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+const RAZORPAY_ENABLED = !!(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET);
+console.log(RAZORPAY_ENABLED
+  ? `💳 Razorpay: ${RAZORPAY_KEY_ID.startsWith('rzp_live_') ? 'LIVE' : 'test'} keys loaded | webhook secret: ${RAZORPAY_WEBHOOK_SECRET ? 'set' : 'NOT set'}`
+  : '💳 Razorpay: keys missing — recharge is disabled');
+
+const rateLimitCreateOrder = createPerMinuteRateLimit('payments-create-order', 10);
+const rateLimitVerifyPayment = createPerMinuteRateLimit('payments-verify', 20);
+
+function hmacSha256Hex(secret, data) {
+  return crypto.createHmac('sha256', secret).update(data).digest('hex');
+}
+function safeEqualHex(a, b) {
+  const x = Buffer.from(String(a || ''), 'utf8');
+  const y = Buffer.from(String(b || ''), 'utf8');
+  return x.length === y.length && x.length > 0 && crypto.timingSafeEqual(x, y);
+}
+
+async function razorpayCreateOrder({ amountPaise, receipt, notes }) {
+  const auth = Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString('base64');
+  const resp = await fetch('https://api.razorpay.com/v1/orders', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Basic ${auth}` },
+    body: JSON.stringify({ amount: amountPaise, currency: 'INR', receipt, notes })
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data?.id) {
+    throw new Error(`Razorpay order failed (${resp.status}): ${data?.error?.description || 'unknown error'}`);
+  }
+  return data;
+}
+
+// Active packs, cheapest first. Custom row carries its limits and rate.
+async function loadActivePacks() {
+  const { data, error } = await supabase
+    .from('credit_packs')
+    .select('code, name, price_inr, neux, is_custom, min_inr, max_inr, neux_per_inr, sort_order')
+    .eq('is_active', true)
+    .order('sort_order', { ascending: true });
+  if (error) throw error;
+  return data || [];
+}
+
+// GET /api/packs — what the recharge page shows.
+app.get('/api/packs', requireAuth, async (req, res) => {
+  try {
+    const packs = await loadActivePacks();
+    res.json({
+      success: true,
+      enabled: RAZORPAY_ENABLED,
+      packs: packs.map(p => p.is_custom
+        ? { code: p.code, name: p.name, isCustom: true, minInr: p.min_inr, maxInr: p.max_inr, neuxPerInr: p.neux_per_inr }
+        : { code: p.code, name: p.name, isCustom: false, priceInr: p.price_inr, neux: p.neux })
+    });
+  } catch (error) {
+    console.error('❌ Packs Fetch Error:', error);
+    res.status(500).json({ success: false, error: 'Could not load recharge packs.' });
+  }
+});
+
+// POST /api/payments/create-order  { packCode, customAmountInr? }
+app.post('/api/payments/create-order', requireAuth, rateLimitCreateOrder, async (req, res) => {
+  try {
+    if (!RAZORPAY_ENABLED) {
+      return res.status(503).json({ success: false, error: 'Recharge is not available right now.' });
+    }
+    const userId = req.verifiedUserId; // ✅ server-verified
+    const packCode = String(req.body?.packCode || '').trim();
+
+    const packs = await loadActivePacks();
+    const pack = packs.find(p => p.code === packCode);
+    if (!pack) return res.status(400).json({ success: false, error: 'This pack is not available.' });
+
+    let priceInr, neux;
+    if (pack.is_custom) {
+      const amount = Number(req.body?.customAmountInr);
+      if (!Number.isInteger(amount) || amount < pack.min_inr || amount > pack.max_inr) {
+        return res.status(400).json({ success: false, error: `Enter a whole amount between ₹${pack.min_inr} and ₹${pack.max_inr}.` });
+      }
+      priceInr = amount;
+      neux = amount * pack.neux_per_inr;
+    } else {
+      priceInr = pack.price_inr;
+      neux = pack.neux;
+    }
+    const amountPaise = priceInr * 100;
+
+    const receipt = `neux_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`; // ≤ 40 chars
+    const order = await razorpayCreateOrder({
+      amountPaise,
+      receipt,
+      notes: { user_id: userId, pack_code: pack.code, neux: String(neux) }
+    });
+
+    const { error: insertErr } = await supabase.from('payments').insert({
+      user_id: userId,
+      razorpay_order_id: order.id,
+      pack_code: pack.code,
+      amount_paise: amountPaise,
+      currency: 'INR',
+      neux,
+      status: 'created'
+    });
+    if (insertErr) throw insertErr;
+
+    res.json({
+      success: true,
+      keyId: RAZORPAY_KEY_ID,
+      orderId: order.id,
+      amountPaise,
+      currency: 'INR',
+      neux,
+      packName: pack.name
+    });
+  } catch (error) {
+    console.error('❌ Create Order Error:', error);
+    res.status(500).json({ success: false, error: 'Could not start the payment. Please try again.' });
+  }
+});
+
+// POST /api/payments/verify  { razorpay_order_id, razorpay_payment_id, razorpay_signature }
+// Called by the browser right after Checkout succeeds, so NEUX shows up instantly.
+app.post('/api/payments/verify', requireAuth, rateLimitVerifyPayment, async (req, res) => {
+  try {
+    if (!RAZORPAY_ENABLED) {
+      return res.status(503).json({ success: false, error: 'Recharge is not available right now.' });
+    }
+    const userId = req.verifiedUserId; // ✅ server-verified
+    const orderId = String(req.body?.razorpay_order_id || '');
+    const paymentId = String(req.body?.razorpay_payment_id || '');
+    const signature = String(req.body?.razorpay_signature || '');
+    if (!orderId || !paymentId || !signature) {
+      return res.status(400).json({ success: false, error: 'Missing payment details.' });
+    }
+
+    const { data: payment, error: readErr } = await supabase
+      .from('payments')
+      .select('user_id, status')
+      .eq('razorpay_order_id', orderId)
+      .maybeSingle();
+    if (readErr) throw readErr;
+    if (!payment || payment.user_id !== userId) {
+      return res.status(404).json({ success: false, error: 'Payment not found.' });
+    }
+
+    const expected = hmacSha256Hex(RAZORPAY_KEY_SECRET, `${orderId}|${paymentId}`);
+    if (!safeEqualHex(expected, signature)) {
+      console.warn(`⚠️ Payment signature mismatch: user=${userId} order=${orderId}`);
+      return res.status(400).json({ success: false, error: 'Payment could not be verified.' });
+    }
+
+    const { data: rows, error: rpcErr } = await supabase.rpc('credit_payment', {
+      p_order_id: orderId,
+      p_payment_id: paymentId
+    });
+    if (rpcErr) throw rpcErr;
+    const row = Array.isArray(rows) ? rows[0] : rows;
+    console.log(`💳 Payment verified: user=${userId} order=${orderId} credited=${!!row?.credited}`);
+
+    res.json({ success: true, credited: !!row?.credited, neuxBalance: Number(row?.balance) || 0 });
+  } catch (error) {
+    console.error('❌ Verify Payment Error:', error);
+    res.status(500).json({ success: false, error: 'Payment received but we could not update your NEUX yet. It will be added shortly.' });
+  }
+});
+
+// POST /api/payments/webhook — called by Razorpay's servers (no user login).
+// Trust comes only from the X-Razorpay-Signature over the raw body.
+app.post('/api/payments/webhook', async (req, res) => {
+  try {
+    if (!RAZORPAY_WEBHOOK_SECRET) {
+      console.warn('⚠️ Razorpay webhook received but RAZORPAY_WEBHOOK_SECRET is not set — ignored.');
+      return res.status(503).json({ ok: false });
+    }
+    const signature = String(req.headers['x-razorpay-signature'] || '');
+    const raw = req.rawBody;
+    if (!raw || !safeEqualHex(hmacSha256Hex(RAZORPAY_WEBHOOK_SECRET, raw), signature)) {
+      console.warn('⚠️ Razorpay webhook with a bad signature — ignored.');
+      return res.status(400).json({ ok: false });
+    }
+
+    const event = String(req.body?.event || '');
+    const pay = req.body?.payload?.payment?.entity || {};
+    const orderId = String(pay.order_id || req.body?.payload?.order?.entity?.id || '');
+    const paymentId = String(pay.id || '');
+    if (!orderId) return res.json({ ok: true }); // not one of our orders
+
+    const { data: payment, error: readErr } = await supabase
+      .from('payments')
+      .select('amount_paise, status')
+      .eq('razorpay_order_id', orderId)
+      .maybeSingle();
+    if (readErr) throw readErr;
+    if (!payment) return res.json({ ok: true }); // unknown order — nothing to do
+
+    if (event === 'payment.captured' || event === 'order.paid') {
+      if (Number(pay.amount) && Number(pay.amount) !== Number(payment.amount_paise)) {
+        console.error(`❌ Webhook amount mismatch for ${orderId}: paid=${pay.amount} expected=${payment.amount_paise} — NOT credited.`);
+        return res.json({ ok: true });
+      }
+      const { data: rows, error: rpcErr } = await supabase.rpc('credit_payment', {
+        p_order_id: orderId,
+        p_payment_id: paymentId || null
+      });
+      if (rpcErr) throw rpcErr;
+      const row = Array.isArray(rows) ? rows[0] : rows;
+      console.log(`💳 Webhook ${event}: order=${orderId} credited=${!!row?.credited}`);
+    } else if (event === 'payment.failed') {
+      if (payment.status === 'created') {
+        await supabase.from('payments')
+          .update({ status: 'failed', razorpay_payment_id: paymentId || null, updated_at: new Date().toISOString() })
+          .eq('razorpay_order_id', orderId)
+          .eq('status', 'created');
+      }
+      console.log(`💳 Webhook payment.failed: order=${orderId}`);
+    }
+
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('❌ Razorpay Webhook Error:', error);
+    res.status(500).json({ ok: false }); // Razorpay will retry
   }
 });
 
