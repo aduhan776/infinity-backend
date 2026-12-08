@@ -38,6 +38,23 @@ app.use(express.urlencoded({ limit: '15mb', extended: true }));
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
+// 🤖 GEMINI MODELS — switch from Render env, no code change needed.
+//   GEMINI_MODEL           main model for every Gemini feature (default gemini-3.1-flash-lite)
+//   GEMINI_FALLBACK_MODEL  tried automatically when the main model is busy
+//                          (503 / overloaded / 429). Unset or same as main → no fallback.
+const GEMINI_MODEL = String(process.env.GEMINI_MODEL || '').trim() || 'gemini-3.1-flash-lite';
+const GEMINI_FALLBACK_MODEL = (() => {
+  const v = String(process.env.GEMINI_FALLBACK_MODEL || '').trim();
+  return v && v !== GEMINI_MODEL ? v : null;
+})();
+console.log(`🤖 Gemini model: ${GEMINI_MODEL} | fallback: ${GEMINI_FALLBACK_MODEL || 'off'}`);
+
+// The model to switch to after `err` from `modelName`, or null to keep the same one.
+function geminiFallbackFor(modelName, err) {
+  if (!GEMINI_FALLBACK_MODEL || modelName === GEMINI_FALLBACK_MODEL) return null;
+  return isGeminiBusyError(err) ? GEMINI_FALLBACK_MODEL : null;
+}
+
 // 🔑 SUPABASE SERVICE ROLE CLIENT
 // This client uses the service_role key, which BYPASSES all Row Level Security.
 // This is intentional and safe here because:
@@ -216,7 +233,7 @@ app.post('/api/generate-test', requireAuth, async (req, res) => {
     const lang = language || "English";
 
     const model = genAI.getGenerativeModel({ 
-      model: "gemini-3.1-flash-lite",
+      model: GEMINI_MODEL,
       // 🎲 temperature raised from the model's default toward its upper range to
       // meaningfully increase question variety between separate generation calls
       // on the same topic — this alone won't guarantee zero repeats (that needs
@@ -384,10 +401,8 @@ app.post('/api/evaluate-subjective', requireAuth, rateLimitEvaluateSubjective, a
   processingAttempts.add(attemptId);
 
   try {
-    const evaluationModel = genAI.getGenerativeModel({
-      model: "gemini-3.1-flash-lite",
-      generationConfig: { responseMimeType: "application/json" }
-    });
+    // Model is chosen per attempt so a busy main model can fall back.
+    let evaluationModelName = GEMINI_MODEL;
 
     const computedTestTitle = testTitle || "Descriptive Assessment Challenge";
 
@@ -477,15 +492,24 @@ app.post('/api/evaluate-subjective', requireAuth, rateLimitEvaluateSubjective, a
     while (retries > 0) {
       try {
         console.log(`🔍 Batch-evaluating ${questionsWithSignedUrls.length} subjective questions for attempt ${attemptId}...`);
+        const evaluationModel = genAI.getGenerativeModel({
+          model: evaluationModelName,
+          generationConfig: { responseMimeType: "application/json" }
+        });
         const result = await evaluationModel.generateContent(generativePayloadParts);
         const finalResponse = await result.response;
         evaluationResultText = finalResponse.text();
         break;
       } catch (err) {
         retries--;
-        console.warn(`⚠️ Batch subjective evaluator hit an error. Retrying...`);
+        console.warn(`⚠️ Batch subjective evaluator hit an error (${evaluationModelName}). Retrying...`);
         if (retries === 0) throw err;
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        const fallback = geminiFallbackFor(evaluationModelName, err);
+        if (fallback) {
+          console.warn(`🔁 subjective evaluation: ${evaluationModelName} busy — switching to ${fallback}`);
+          evaluationModelName = fallback;
+        }
+        await new Promise(resolve => setTimeout(resolve, fallback ? 500 : 2000));
       }
     }
 
@@ -2746,15 +2770,16 @@ Return ONLY this JSON:
 }
 
 async function askGeminiForExamPattern(query, isFinalRound) {
-  const model = genAI.getGenerativeModel({
-    model: "gemini-3.1-flash-lite",
+  const modelFor = (name) => genAI.getGenerativeModel({
+    model: name,
     generationConfig: { responseMimeType: "application/json", temperature: 0.2 }
   });
 
   const startedAt = Date.now();
   const prompt = buildAiExamLookupPrompt(query, isFinalRound);
 
-  const attempt = async (msLeft) => {
+  const attempt = async (msLeft, modelName) => {
+    const model = modelFor(modelName);
     let timer;
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error('Gemini exam lookup timed out')), msLeft);
@@ -2768,7 +2793,7 @@ async function askGeminiForExamPattern(query, isFinalRound) {
   };
 
   try {
-    return await attempt(AI_LOOKUP_TIMEOUT_MS);
+    return await attempt(AI_LOOKUP_TIMEOUT_MS, GEMINI_MODEL);
   } catch (err) {
     // Gemini's "high demand" 503 / 429 usually clears in a second or two:
     // retry ONCE, only if enough of the time budget is left.
@@ -2776,8 +2801,10 @@ async function askGeminiForExamPattern(query, isFinalRound) {
     const isBusy = /\b(503|429)\b|high demand|overloaded|unavailable/i.test(message);
     const msLeft = AI_LOOKUP_TIMEOUT_MS - (Date.now() - startedAt) - 2000;
     if (!isBusy || msLeft < 8000) throw err;
-    await new Promise(r => setTimeout(r, 2000));
-    return attempt(msLeft);
+    const fallback = geminiFallbackFor(GEMINI_MODEL, err);
+    if (fallback) console.warn(`🔁 exam lookup: ${GEMINI_MODEL} busy — switching to ${fallback}`);
+    await new Promise(r => setTimeout(r, fallback ? 500 : 2000));
+    return attempt(msLeft, fallback || GEMINI_MODEL);
   }
 }
 
@@ -3055,7 +3082,7 @@ app.post('/api/exam-patterns/ai-lookup', requireAuth, rateLimitExamPatternAiLook
 //   match_topic, user_subtopic_seen, pick_pool_questions, record_attempts.
 // ======================================================================
 
-const GEMINI_POOL_MODEL = "gemini-3.1-flash-lite";
+const GEMINI_POOL_MODEL = GEMINI_MODEL; // pool generation + match-topic (set via GEMINI_MODEL env)
 // Optional thinking level for pool generation only (env GEMINI_POOL_THINKING:
 // minimal | low | medium | high). Unset/invalid → no thinkingConfig is sent.
 const GEMINI_THINKING_LEVELS = ['minimal', 'low', 'medium', 'high'];
@@ -3473,12 +3500,15 @@ async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, la
   // (The legacy SDK's types don't list thinkingConfig, but it JSON-serialises
   // generationConfig as-is, so the field reaches the API.)
   if (thinkingLevel) generationConfig.thinkingConfig = { thinkingLevel };
-  const model = genAI.getGenerativeModel({ model: modelName, generationConfig });
+  // Model is picked per attempt: when the current one is busy (503/429) and a
+  // GEMINI_FALLBACK_MODEL is set, the remaining attempts use the fallback.
+  let currentModelName = modelName;
 
   let lastErr;
   for (let attempt = 1; attempt <= 3; attempt++) {
     let timer;
     try {
+      const model = genAI.getGenerativeModel({ model: currentModelName, generationConfig });
       await waitForGeminiSlot();
       const timeout = new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
@@ -3493,13 +3523,21 @@ async function callGeminiJson(prompt, { temperature = 1.0, timeoutMs = 60000, la
       } catch (e) {
         parseErr = e;
       }
-      logGeminiUsage(label, modelName, thinkingLevel, result, parseErr ? null : parsed, !!parseErr);
+      logGeminiUsage(label, currentModelName, thinkingLevel, result, parseErr ? null : parsed, !!parseErr);
       if (parseErr) throw parseErr;
       return parsed;
     } catch (err) {
       lastErr = err;
+      console.warn(`⚠️ ${label}: attempt ${attempt}/3 failed (${currentModelName}) — ${String(err?.message || err).slice(0, 220)}`);
+      const fallback = attempt < 3 ? geminiFallbackFor(currentModelName, err) : null;
+      if (fallback) {
+        // Switch model and retry quickly — waiting on the busy model won't help.
+        console.warn(`🔁 ${label}: ${currentModelName} busy — switching to ${fallback}`);
+        currentModelName = fallback;
+        await sleepMs(500);
+        continue;
+      }
       const delay = geminiRetryDelayMs(err);
-      console.warn(`⚠️ ${label}: attempt ${attempt}/3 failed — ${String(err?.message || err).slice(0, 220)}`);
       if (delay === null) break;
       if (attempt < 3) await sleepMs(delay);
     } finally {
