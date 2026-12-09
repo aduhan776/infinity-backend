@@ -27,7 +27,11 @@ app.use(cors({
     } else {
       callback(new Error('Access blocked by Infinity Security Framework Gateway (CORS Violation).'));
     }
-  }
+  },
+  // navigator.sendBeacon (BrainFeed tab-close save) always sends in
+  // credentials mode "include"; without this header the browser blocks it.
+  // Safe here because only the allowed origins above ever get CORS headers.
+  credentials: true
 }));
 
 // Reduced payload window safely from 50mb to 15mb to prevent malicious DoS memory utilization overheads
