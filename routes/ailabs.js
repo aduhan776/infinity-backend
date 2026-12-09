@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { supabase } from '../lib/supabase.js';
 import { requireAuth } from '../middleware/auth.js';
-import { NEUX_PER_OBJECTIVE_QUESTION, NEUX_PER_SUBJECTIVE_QUESTION, getNeuxBalance, spendNeux } from '../services/neux.js';
+import { NEUX_PER_OBJECTIVE_QUESTION, NEUX_PER_SUBJECTIVE_QUESTION, getNeuxBalance, getReservation, markReservationFailed, refundReservation, settleReservation } from '../services/neux.js';
 
 const router = Router();
 
@@ -36,55 +36,56 @@ router.post('/api/ailabs/check-credits', requireAuth, async (req, res) => {
 });
 
 // ======================================================================
-// 🎯 ROUTE (NEW): DEDUCT AI LABS CREDITS
-// AI Labs bills per QUESTION from the shared NEUX wallet (BrainFeed bills
-// NEUX_PER_BRAINFEED_SESSION per 15-question session from the same wallet).
-//   1 Objective question  = NEUX_PER_OBJECTIVE_QUESTION  (1 NEUX)
-//   1 Subjective question = NEUX_PER_SUBJECTIVE_QUESTION (2 NEUX) (generation +
-//                           image evaluation + feedback costs roughly double)
-// Called only AFTER a generation run fully succeeds, so a failed or
-// partially-failed run never costs the student anything. The counts come
-// from the questions that were actually produced, not what was requested.
+// 🎯 ROUTE: DEDUCT AI LABS CREDITS — RETIRED
+// Charging now happens on the server inside /api/pool/get-questions,
+// before any question is made (see services/neux.js). This route only
+// answers so an old open tab doesn't show an error; it charges nothing.
 // ======================================================================
 router.post('/api/ailabs/deduct-credit', requireAuth, async (req, res) => {
   try {
+    const neuxBalance = await getNeuxBalance(req.verifiedUserId);
+    res.json({ success: true, neuxBalance, charged: 0 });
+  } catch (error) {
+    console.error("❌ Deduct AI Labs Credit (retired) Error:", error);
+    res.status(500).json({ success: false, error: "Could not read your balance." });
+  }
+});
+
+// ======================================================================
+// 🎯 ROUTE: RELEASE AN UNFINISHED AI LABS PAPER
+// POST /api/ailabs/release-paper { testId }
+// The frontend calls this when it gives up on a paper (a batch failed or
+// kept coming back short). The paper is refunded in full only when the
+// SERVER itself saw it fail or come back short (failure_seen), or when
+// not a single question was delivered — so a client cannot take
+// questions and then ask for its money back.
+// ======================================================================
+router.post('/api/ailabs/release-paper', requireAuth, async (req, res) => {
+  try {
     const studentId = req.verifiedUserId; // ✅ server-verified
-    const { testId, testTitle, objectiveCount, subjectiveCount } = req.body;
-
-    const objCount = Number(objectiveCount) || 0;
-    const subCount = Number(subjectiveCount) || 0;
-
-    if (!testId) {
+    const testId = String(req.body?.testId || '').trim();
+    if (!/^[A-Za-z0-9_.:-]{1,200}$/.test(testId)) {
       return res.status(400).json({ success: false, error: "testId is required." });
     }
-    if (objCount === 0 && subCount === 0) {
-      return res.status(400).json({ success: false, error: "Nothing was generated — nothing to charge for." });
+
+    const r = await getReservation({ userId: studentId, feature: 'ai_labs', reference: testId });
+    if (!r) return res.json({ success: true, refunded: false, neuxBalance: await getNeuxBalance(studentId) });
+    if (r.status === 'refunded') return res.json({ success: true, refunded: false, alreadyRefunded: true, neuxBalance: await getNeuxBalance(studentId) });
+
+    const nothingDelivered = (r.obj_served + r.sub_served) === 0;
+    if (r.failure_seen || nothingDelivered) {
+      const out = await refundReservation({ userId: studentId, feature: 'ai_labs', reference: testId });
+      console.log(`💎 NEUX refund (release-paper): user=${studentId} ai_labs ref=${testId} refunded=${out.refunded} balance=${out.balance}`);
+      return res.json({ success: true, refunded: out.refunded, neuxBalance: out.balance });
     }
 
-    const totalCost = (objCount * NEUX_PER_OBJECTIVE_QUESTION) + (subCount * NEUX_PER_SUBJECTIVE_QUESTION);
-
-    // once = true: a retried call for the same testId must never double-charge.
-    const result = await spendNeux({
-      userId: studentId,
-      amount: totalCost,
-      feature: 'ai_labs',
-      reference: testId,
-      label: testTitle || 'AI Labs Test',
-      once: true
-    });
-
-    // The questions were already delivered, so a failed charge is logged,
-    // not returned as an error.
-    if (!result.ok) {
-      console.warn(`⚠️ NEUX charge skipped: user=${studentId} feature=ai_labs amount=${totalCost} reason=${result.reason}`);
-      return res.json({ success: true, neuxBalance: result.balance, charged: 0 });
-    }
-
-    res.json({ success: true, neuxBalance: result.balance, charged: totalCost });
+    // No failure seen by the server: only the questions never delivered come back.
+    const out = await settleReservation({ userId: studentId, feature: 'ai_labs', reference: testId });
+    res.json({ success: true, refunded: false, refundedUnused: out.refund, neuxBalance: out.balance });
 
   } catch (error) {
-    console.error("❌ Deduct AI Labs Credit Error:", error);
-    res.status(500).json({ success: false, error: error.message || "Failed to deduct credits." });
+    console.error("❌ Release Paper Error:", error);
+    res.status(500).json({ success: false, error: "Could not release this test." });
   }
 });
 
@@ -122,10 +123,26 @@ router.post('/api/ailabs/save-generated-test', requireAuth, async (req, res) => 
 
     if (error) throw error;
 
-    res.json({ success: true });
+    // The paper is final now: give back the NEUX for any questions that were
+    // paid for but never delivered (e.g. a section that came back short).
+    let settled = null;
+    try {
+      settled = await settleReservation({ userId: studentId, feature: 'ai_labs', reference: String(testId) });
+      if (settled.refund > 0) console.log(`💎 NEUX unused refund: user=${studentId} ai_labs ref=${testId} refund=${settled.refund} balance=${settled.balance}`);
+    } catch (settleErr) {
+      console.error(`❌ NEUX settle failed: user=${studentId} ai_labs ref=${testId}`, settleErr);
+    }
+
+    res.json({ success: true, refundedUnused: settled?.refund || 0, neuxBalance: settled?.balance });
 
   } catch (error) {
     console.error("❌ Save Generated Test Error:", error);
+    // The paper could not be stored, so the student can never open it: a
+    // server-side failure, which makes the whole paper refundable.
+    const ref = String(req.body?.testId || '');
+    if (/^[A-Za-z0-9_.:-]{1,200}$/.test(ref)) {
+      await markReservationFailed({ userId: req.verifiedUserId, feature: 'ai_labs', reference: ref }).catch(() => {});
+    }
     res.status(500).json({ success: false, error: error.message || "Failed to save generated test." });
   }
 });

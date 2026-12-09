@@ -20,26 +20,100 @@ export async function getNeuxBalance(userId) {
   return data?.neux_balance || 0;
 }
 
-// Charges `amount` NEUX via spend_neux.
-//   → { ok: true, balance }                                   charged (or, with once=true, already charged before)
-//   → { ok: false, reason: 'INSUFFICIENT_NEUX'|'NO_WALLET', balance }
-// Any other failure is thrown.
-export async function spendNeux({ userId, amount, feature, reference, label, once }) {
-  const { data, error } = await supabase.rpc('spend_neux', {
-    p_user: userId,
-    p_amount: amount,
-    p_feature: feature,
-    p_reference: reference,
-    p_label: label,
-    p_once: !!once
+// ----------------------------------------------------------------------
+// 🔒 RESERVATIONS — how every paid question is charged
+// The server charges BEFORE any question is made (reserve_neux), for a
+// whole "paper" identified by a reference (BrainFeed: the session /
+// Load More batch; AI Labs: the test id). Each get-questions call then
+// takes question slots from that reservation (claim_reservation), so a
+// charge never covers more questions than were paid for. If generation
+// fails, the server refunds the whole reservation (refund_reservation),
+// exactly once. All three run as single database transactions that lock
+// the wallet row, so two tabs at once cannot both pass on one balance.
+// The client never decides whether it is charged.
+// ----------------------------------------------------------------------
+export const BRAINFEED_QUESTIONS_PER_SESSION = 15;
+
+const RESERVATION_REASONS = [
+  'INSUFFICIENT_NEUX', 'NO_WALLET', 'RESERVATION_CLOSED',
+  'RESERVATION_EXCEEDED', 'NO_RESERVATION', 'INVALID_COUNTS'
+];
+const reasonOf = (error) => RESERVATION_REASONS.find(r => (error?.message || '').includes(r)) || null;
+
+// → { ok: true, created, balance, objLeft, subLeft }
+// → { ok: false, reason, balance }   (known business reasons; anything else is thrown)
+export async function reserveNeux({ userId, feature, reference, label, amount, obj, sub }) {
+  const { data, error } = await supabase.rpc('reserve_neux', {
+    p_user: userId, p_feature: feature, p_reference: reference, p_label: label,
+    p_amount: amount, p_obj: obj, p_sub: sub
   });
   if (error) {
-    const msg = error.message || '';
-    const reason = msg.includes('INSUFFICIENT_NEUX') ? 'INSUFFICIENT_NEUX'
-      : msg.includes('NO_WALLET') ? 'NO_WALLET'
-      : null;
+    const reason = reasonOf(error);
     if (!reason) throw error;
     return { ok: false, reason, balance: await getNeuxBalance(userId) };
   }
-  return { ok: true, balance: Number(data) || 0 };
+  const row = Array.isArray(data) ? data[0] : data;
+  return { ok: true, created: !!row?.created, balance: Number(row?.balance) || 0, objLeft: row?.obj_left ?? 0, subLeft: row?.sub_left ?? 0 };
+}
+
+// Takes (positive) or gives back (negative) question slots.
+// → { ok: true, objLeft, subLeft } | { ok: false, reason }
+export async function claimReservation({ userId, feature, reference, obj, sub }) {
+  const { data, error } = await supabase.rpc('claim_reservation', {
+    p_user: userId, p_feature: feature, p_reference: reference, p_obj: obj, p_sub: sub
+  });
+  if (error) {
+    const reason = reasonOf(error);
+    if (!reason) throw error;
+    return { ok: false, reason };
+  }
+  const row = Array.isArray(data) ? data[0] : data;
+  return { ok: true, objLeft: row?.obj_left ?? 0, subLeft: row?.sub_left ?? 0 };
+}
+
+// Refunds the whole reservation once. → { refunded, balance }
+export async function refundReservation({ userId, feature, reference, label }) {
+  const { data, error } = await supabase.rpc('refund_reservation', {
+    p_user: userId, p_feature: feature, p_reference: reference, p_label: label || null
+  });
+  if (error) throw error;
+  const row = Array.isArray(data) ? data[0] : data;
+  return { refunded: !!row?.refunded, balance: Number(row?.balance) || 0 };
+}
+
+// Remembers that the server itself saw this paper fail or come back short.
+// Only then may the frontend ask for a refund (/api/ailabs/release-paper).
+export async function markReservationFailed({ userId, feature, reference }) {
+  const { error } = await supabase
+    .from('neux_reservations')
+    .update({ failure_seen: true, updated_at: new Date().toISOString() })
+    .eq('user_id', userId).eq('feature', feature).eq('reference', reference);
+  if (error) throw error;
+}
+
+// Closes a reservation at what was actually delivered and refunds the
+// unused slots (prices from this file, never from the client).
+// Safe to call more than once. → { refund, balance }
+export async function settleReservation({ userId, feature, reference }) {
+  const { data, error } = await supabase.rpc('settle_reservation', {
+    p_user: userId, p_feature: feature, p_reference: reference,
+    p_obj_price: feature === 'brainfeed' ? 0 : NEUX_PER_OBJECTIVE_QUESTION,
+    p_sub_price: feature === 'brainfeed' ? 0 : NEUX_PER_SUBJECTIVE_QUESTION
+  });
+  if (error) {
+    if (reasonOf(error) === 'NO_RESERVATION') return { refund: 0, balance: await getNeuxBalance(userId) };
+    throw error;
+  }
+  const row = Array.isArray(data) ? data[0] : data;
+  return { refund: Number(row?.refund) || 0, balance: Number(row?.balance) || 0 };
+}
+
+export async function getReservation({ userId, feature, reference }) {
+  const { data, error } = await supabase
+    .from('neux_reservations')
+    .select('amount, obj_reserved, sub_reserved, obj_served, sub_served, status, failure_seen')
+    .eq('user_id', userId).eq('feature', feature).eq('reference', reference)
+    .maybeSingle();
+  if (error) throw error;
+  return data;
 }

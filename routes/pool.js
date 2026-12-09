@@ -7,7 +7,8 @@ import { cleanAiText } from '../services/examPatterns.js';
 import { fulfilPlan } from '../services/pool/generator.js';
 import { aiPickChapters, buildExactOptions, chapterOption } from '../services/pool/matchTopic.js';
 import { SUBJECT_SYNONYM_LIST, gaSubjects, getPoolMeta, normAlias, shuffleInPlace, subjectsForSynonym } from '../services/pool/meta.js';
-import { buildMockGroups, buildPracticeGroups, checkCreditGate, groupsToPlan, levelsForExamPattern, loadSeenMap } from '../services/pool/planner.js';
+import { BRAINFEED_QUESTIONS_PER_SESSION, NEUX_PER_BRAINFEED_SESSION, NEUX_PER_OBJECTIVE_QUESTION, NEUX_PER_SUBJECTIVE_QUESTION, claimReservation, markReservationFailed, refundReservation, reserveNeux } from '../services/neux.js';
+import { buildMockGroups, buildPracticeGroups, groupsToPlan, levelsForExamPattern, loadSeenMap } from '../services/pool/planner.js';
 import { UUID_RE } from '../services/textUtils.js';
 
 const router = Router();
@@ -353,11 +354,21 @@ router.post('/api/pool/grade-test', requireAuth, async (req, res) => {
 //             or { source: 'practice', offSyllabus: { subject, text }, examPatternId?: uuid }
 //             examPatternId = the exam the student is preparing for; each
 //             subject then uses that exam's syllabus level (else `level`, default 1).
-// Response: { success, questions: [{ id, question, options, type, subject, topic, language }], meta }
+//   paper (required): which paid "paper" these questions belong to.
+//     BrainFeed: { ref, label? }  — ref = session id (Load More: its own ref);
+//                one ref = one session = NEUX_PER_BRAINFEED_SESSION, 15 questions.
+//     AI Labs:   { ref, objectiveCount, subjectiveCount, label? } — ref = test id;
+//                the whole paper is charged on its first call.
+//   The server charges BEFORE generating (see services/neux.js), never
+//   serves more questions than the reservation paid for, and refunds the
+//   whole reservation itself if generation fails.
+// Response: { success, questions: [...], meta, neuxBalance, charged }
 // ----------------------------------------------------------------------
+const PAPER_REF_RE = /^[A-Za-z0-9_.:-]{1,200}$/;
 const rateLimitGetQuestions = createPerMinuteRateLimit('get-questions', 30);
 
 router.post('/api/pool/get-questions', requireAuth, rateLimitGetQuestions, async (req, res) => {
+  let paid = null; // set once this call has taken paid question slots
   try {
     const studentId = req.verifiedUserId; // ✅ server-verified
     const body = req.body || {};
@@ -368,8 +379,14 @@ router.post('/api/pool/get-questions', requireAuth, rateLimitGetQuestions, async
     const excludeIds = (Array.isArray(body.excludeIds) ? body.excludeIds : [])
       .map(String).filter(id => UUID_RE.test(id)).slice(0, 600);
 
-    const creditBlock = await checkCreditGate(studentId, origin, count, qType);
-    if (creditBlock) return res.status(402).json(creditBlock);
+    const paper = (body.paper && typeof body.paper === 'object') ? body.paper : {};
+    const paperRef = String(paper.ref || '').trim();
+    if (!PAPER_REF_RE.test(paperRef)) {
+      return res.status(400).json({ success: false, error: "Missing test reference — please refresh the page and try again." });
+    }
+    if (origin === 'brainfeed' && (qType !== 'Objective' || count > BRAINFEED_QUESTIONS_PER_SESSION)) {
+      return res.status(400).json({ success: false, error: "Invalid BrainFeed request." });
+    }
 
     const meta = await getPoolMeta();
     let plan;
@@ -407,14 +424,57 @@ router.post('/api/pool/get-questions', requireAuth, rateLimitGetQuestions, async
 
     if (!plan.length) return res.status(400).json({ success: false, error: "Nothing to build for this request." });
 
+    // 💎 Charge (once per paper) and take question slots — only after the
+    // request is known to be valid, and before anything is generated.
+    let objN, subN, amount;
+    if (origin === 'brainfeed') {
+      objN = BRAINFEED_QUESTIONS_PER_SESSION; subN = 0; amount = NEUX_PER_BRAINFEED_SESSION;
+    } else {
+      objN = Math.min(1000, Math.max(0, parseInt(paper.objectiveCount) || 0));
+      subN = Math.min(1000, Math.max(0, parseInt(paper.subjectiveCount) || 0));
+      amount = objN * NEUX_PER_OBJECTIVE_QUESTION + subN * NEUX_PER_SUBJECTIVE_QUESTION;
+      if (objN + subN === 0) return res.status(400).json({ success: false, error: "Invalid test size." });
+    }
+    const paperLabel = cleanAiText(paper.label, 120) || (origin === 'brainfeed' ? 'BrainFeed Session' : 'AI Labs Test');
+    const reserved = await reserveNeux({ userId: studentId, feature: origin, reference: paperRef, label: paperLabel, amount, obj: objN, sub: subN });
+    if (!reserved.ok) {
+      if (reserved.reason === 'INSUFFICIENT_NEUX' || reserved.reason === 'NO_WALLET') {
+        return res.status(402).json({
+          success: false, insufficientCredits: true, feature: origin, available: reserved.balance, required: amount,
+          error: origin === 'brainfeed'
+            ? `You need ${amount} NEUX for a BrainFeed session — you have ${reserved.balance}.`
+            : `You need ${amount} NEUX for this AI Labs test — you have ${reserved.balance}.`
+        });
+      }
+      return res.status(409).json({ success: false, paperClosed: true, error: "This test was cancelled and refunded. Please start it again." });
+    }
+    const claimObj = qType === 'Objective' ? count : 0;
+    const claimSub = qType === 'Subjective' ? count : 0;
+    const claim = await claimReservation({ userId: studentId, feature: origin, reference: paperRef, obj: claimObj, sub: claimSub });
+    if (!claim.ok) {
+      return res.status(409).json({ success: false, paperClosed: claim.reason === 'RESERVATION_CLOSED', error: "This test already has all the questions it was paid for." });
+    }
+    paid = { userId: studentId, feature: origin, reference: paperRef, label: paperLabel, claimObj, claimSub };
+
     const { rows, generationFailed } = await fulfilPlan({ studentId, plan, qType, excludeIds, origin, meta });
 
     if (!rows.length) {
+      const refund = await refundPaid(paid, 'nothing generated');
       if (generationFailed) {
-        return res.status(503).json({ success: false, upstreamBusy: true, error: "Our question generator is under heavy load right now. Please try again in a few minutes." });
+        return res.status(503).json({ success: false, upstreamBusy: true, refunded: true, neuxBalance: refund?.balance, error: "Our question generator is under heavy load right now. Please try again in a few minutes. Your NEUX were not charged." });
       }
-      return res.status(500).json({ success: false, error: "Could not build questions for this request." });
+      return res.status(500).json({ success: false, refunded: true, neuxBalance: refund?.balance, error: "Could not build questions for this request. Your NEUX were not charged." });
     }
+
+    // Fewer questions than asked: give the unused slots back so the next
+    // batch of this paper can use them, and remember that the server saw
+    // a shortfall (an AI Labs paper may then be refunded via release-paper).
+    const shortBy = count - rows.length;
+    if (shortBy > 0) {
+      await claimReservation({ userId: studentId, feature: origin, reference: paperRef, obj: claimObj ? -shortBy : 0, sub: claimSub ? -shortBy : 0 });
+      if (origin === 'ai_labs') await markReservationFailed({ userId: studentId, feature: origin, reference: paperRef });
+    }
+    paid = null; // delivered — no refund from here on
 
     shuffleInPlace(rows);
     const questions = rows.map(r => {
@@ -446,16 +506,34 @@ router.post('/api/pool/get-questions', requireAuth, rateLimitGetQuestions, async
         freshlyGenerated: tally('generated'),
         repeats: tally('repeat'),
         shortBy: Math.max(0, count - questions.length)
-      }
+      },
+      neuxBalance: reserved.balance,
+      charged: reserved.created ? amount : 0
     });
   } catch (error) {
     console.error("❌ Get Questions Error:", error);
+    const refund = paid ? await refundPaid(paid, 'error') : null;
+    const refundNote = refund ? " Your NEUX were not charged." : "";
     if (isGeminiBusyError(error)) {
-      return res.status(503).json({ success: false, upstreamBusy: true, error: "Our question generator is under heavy load right now. Please try again in a few minutes." });
+      return res.status(503).json({ success: false, upstreamBusy: true, refunded: !!refund, neuxBalance: refund?.balance, error: "Our question generator is under heavy load right now. Please try again in a few minutes." + refundNote });
     }
-    res.status(500).json({ success: false, error: "Failed to build questions. Please try again." });
+    res.status(500).json({ success: false, refunded: !!refund, neuxBalance: refund?.balance, error: "Failed to build questions. Please try again." + refundNote });
   }
 });
+
+// A paid get-questions call that produced nothing: the server saw the
+// failure itself, so the whole reservation (= the whole paper) is refunded.
+async function refundPaid(paid, why) {
+  try {
+    await claimReservation({ ...paid, obj: -paid.claimObj, sub: -paid.claimSub }).catch(() => {});
+    const r = await refundReservation(paid);
+    console.log(`💎 NEUX refund (${why}): user=${paid.userId} ${paid.feature} ref=${paid.reference} refunded=${r.refunded} balance=${r.balance}`);
+    return r;
+  } catch (e) {
+    console.error(`❌ NEUX refund FAILED (${why}): user=${paid.userId} ${paid.feature} ref=${paid.reference}`, e);
+    return null;
+  }
+}
 
 // ----------------------------------------------------------------------
 // 🎯 ROUTE: MATCH A TYPED TOPIC TO CHAPTERS

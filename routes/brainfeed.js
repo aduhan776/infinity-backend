@@ -1,20 +1,12 @@
 import { Router } from 'express';
 import { supabase } from '../lib/supabase.js';
 import { requireAuth } from '../middleware/auth.js';
-import { NEUX_PER_BRAINFEED_SESSION, getNeuxBalance, spendNeux } from '../services/neux.js';
+import { getNeuxBalance } from '../services/neux.js';
 
 const router = Router();
 
 // ======================================================================
-// 🎯 ROUTE (NEW): CHARGE NEUX FOR A BRAINFEED SESSION (called at load time, not at
-// completion). Called once when a fresh 15-question batch loads, and
-// again if the student uses "Load More" (max 2 calls per user-facing
-// session, since Load More is capped at one use). Deducting at load time
-// — rather than at completion — means a credit is spent the moment the
-// questions are served, so a student can't dodge the charge by closing
-// the tab before finishing. Each call is its own independent ledger row,
-// even though multiple calls can share the same sessionUUID as their
-// reference (both point to the same logical session).
+// 🎯 ROUTE: BRAINFEED CHARGE — RETIRED (see note above the route below)
 // ======================================================================
 // Shared helper: builds the same human-readable session label used both when
 // a credit is deducted (credit_transactions.session_label) and when the
@@ -26,41 +18,16 @@ function buildBrainfeedSessionLabel(exam, subjectSection, subject) {
     : 'BrainFeed Session';
 }
 
+// Charging now happens on the server inside /api/pool/get-questions,
+// before any question is made (see services/neux.js). This retired route
+// only answers so an old open tab doesn't show an error; it charges nothing.
 router.post('/api/brainfeed/deduct-credit', requireAuth, async (req, res) => {
   try {
-    const studentId = req.verifiedUserId; // ✅ server-verified
-    const { sessionUUID, exam, subjectSection, subject } = req.body;
-
-    if (!sessionUUID) {
-      return res.status(400).json({ success: false, error: "sessionUUID is required." });
-    }
-
-    const sessionLabel = buildBrainfeedSessionLabel(exam, subjectSection, subject);
-    const amount = NEUX_PER_BRAINFEED_SESSION;
-
-    // once = false: Load More legitimately charges a second time with the
-    // same sessionUUID as reference.
-    const result = await spendNeux({
-      userId: studentId,
-      amount,
-      feature: 'brainfeed',
-      reference: sessionUUID,
-      label: sessionLabel,
-      once: false
-    });
-
-    // The questions were already delivered, so a failed charge is logged,
-    // not returned as an error.
-    if (!result.ok) {
-      console.warn(`⚠️ NEUX charge skipped: user=${studentId} feature=brainfeed amount=${amount} reason=${result.reason}`);
-      return res.json({ success: true, neuxBalance: result.balance, charged: 0 });
-    }
-
-    res.json({ success: true, neuxBalance: result.balance, charged: amount });
-
+    const neuxBalance = await getNeuxBalance(req.verifiedUserId);
+    res.json({ success: true, neuxBalance, charged: 0 });
   } catch (error) {
-    console.error("❌ Deduct BrainFeed Credit Error:", error);
-    res.status(500).json({ success: false, error: error.message || "Failed to deduct credit." });
+    console.error("❌ Deduct BrainFeed Credit (retired) Error:", error);
+    res.status(500).json({ success: false, error: "Could not read your balance." });
   }
 });
 

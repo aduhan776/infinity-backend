@@ -1,6 +1,5 @@
 import { supabase } from '../../lib/supabase.js';
 import { getExamPatternIndex } from '../examPatterns.js';
-import { NEUX_PER_BRAINFEED_SESSION, NEUX_PER_OBJECTIVE_QUESTION, NEUX_PER_SUBJECTIVE_QUESTION, getNeuxBalance } from '../neux.js';
 import { UUID_RE } from '../textUtils.js';
 import { fallbackSyllabusForSection, shuffleInPlace } from './meta.js';
 
@@ -193,22 +192,4 @@ export function groupsToPlan(groups, seenMap) {
     else merged.set(e.key, e);
   }
   return [...merged.values()];
-}
-
-// Same credit rule as build-test.
-export async function checkCreditGate(studentId, origin, count, qType) {
-  const available = await getNeuxBalance(studentId);
-
-  if (origin === 'brainfeed') {
-    const required = NEUX_PER_BRAINFEED_SESSION;
-    if (available < required) {
-      return { success: false, insufficientCredits: true, feature: 'brainfeed', available, required, error: `You need ${required} NEUX for a BrainFeed session — you have ${available}.` };
-    }
-    return null;
-  }
-  const required = count * (qType === 'Subjective' ? NEUX_PER_SUBJECTIVE_QUESTION : NEUX_PER_OBJECTIVE_QUESTION);
-  if (available < required) {
-    return { success: false, insufficientCredits: true, feature: 'ai_labs', available, required, error: `You need ${required} NEUX for this AI Labs test — you have ${available}.` };
-  }
-  return null;
 }
