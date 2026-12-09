@@ -7,7 +7,7 @@ import { cleanAiText } from '../services/examPatterns.js';
 import { fulfilPlan } from '../services/pool/generator.js';
 import { aiPickChapters, buildExactOptions, chapterOption } from '../services/pool/matchTopic.js';
 import { SUBJECT_SYNONYM_LIST, gaSubjects, getPoolMeta, normAlias, shuffleInPlace, subjectsForSynonym } from '../services/pool/meta.js';
-import { BRAINFEED_QUESTIONS_PER_SESSION, NEUX_PER_BRAINFEED_SESSION, NEUX_PER_OBJECTIVE_QUESTION, NEUX_PER_SUBJECTIVE_QUESTION, claimReservation, markReservationFailed, refundReservation, reserveNeux } from '../services/neux.js';
+import { BRAINFEED_QUESTIONS_PER_SESSION, NEUX_PER_BRAINFEED_SESSION, NEUX_PER_OBJECTIVE_QUESTION, NEUX_PER_SUBJECTIVE_QUESTION, claimReservation, markReservationFailed, refundReservation, reserveNeux, settleReservation } from '../services/neux.js';
 import { buildMockGroups, buildPracticeGroups, groupsToPlan, levelsForExamPattern, loadSeenMap } from '../services/pool/planner.js';
 import { UUID_RE } from '../services/textUtils.js';
 
@@ -470,9 +470,20 @@ router.post('/api/pool/get-questions', requireAuth, rateLimitGetQuestions, async
     // batch of this paper can use them, and remember that the server saw
     // a shortfall (an AI Labs paper may then be refunded via release-paper).
     const shortBy = count - rows.length;
+    let neuxBalance = reserved.balance;
+    let refundedUnused = 0;
     if (shortBy > 0) {
       await claimReservation({ userId: studentId, feature: origin, reference: paperRef, obj: claimObj ? -shortBy : 0, sub: claimSub ? -shortBy : 0 });
-      if (origin === 'ai_labs') await markReservationFailed({ userId: studentId, feature: origin, reference: paperRef });
+      if (origin === 'ai_labs') {
+        await markReservationFailed({ userId: studentId, feature: origin, reference: paperRef });
+      } else {
+        // A BrainFeed session is one request: settle it now so the student
+        // pays only for the questions they actually got.
+        const settled = await settleReservation({ userId: studentId, feature: origin, reference: paperRef });
+        refundedUnused = settled.refund;
+        neuxBalance = settled.balance;
+        if (refundedUnused > 0) console.log(`💎 NEUX unused refund: user=${studentId} brainfeed ref=${paperRef} refund=${refundedUnused} balance=${neuxBalance}`);
+      }
     }
     paid = null; // delivered — no refund from here on
 
@@ -507,8 +518,9 @@ router.post('/api/pool/get-questions', requireAuth, rateLimitGetQuestions, async
         repeats: tally('repeat'),
         shortBy: Math.max(0, count - questions.length)
       },
-      neuxBalance: reserved.balance,
-      charged: reserved.created ? amount : 0
+      neuxBalance,
+      charged: reserved.created ? amount - refundedUnused : 0,
+      refundedUnused
     });
   } catch (error) {
     console.error("❌ Get Questions Error:", error);

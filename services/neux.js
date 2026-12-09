@@ -33,6 +33,9 @@ export async function getNeuxBalance(userId) {
 // The client never decides whether it is charged.
 // ----------------------------------------------------------------------
 export const BRAINFEED_QUESTIONS_PER_SESSION = 15;
+// Used to refund a BrainFeed session that came back with fewer questions:
+// the student pays only for the questions they got.
+export const BRAINFEED_NEUX_PER_QUESTION = Math.floor(NEUX_PER_BRAINFEED_SESSION / BRAINFEED_QUESTIONS_PER_SESSION);
 
 const RESERVATION_REASONS = [
   'INSUFFICIENT_NEUX', 'NO_WALLET', 'RESERVATION_CLOSED',
@@ -97,8 +100,9 @@ export async function markReservationFailed({ userId, feature, reference }) {
 export async function settleReservation({ userId, feature, reference }) {
   const { data, error } = await supabase.rpc('settle_reservation', {
     p_user: userId, p_feature: feature, p_reference: reference,
-    p_obj_price: feature === 'brainfeed' ? 0 : NEUX_PER_OBJECTIVE_QUESTION,
-    p_sub_price: feature === 'brainfeed' ? 0 : NEUX_PER_SUBJECTIVE_QUESTION
+    // BrainFeed: the session price spread over its questions (15 NEUX / 15 = 1 each).
+    p_obj_price: feature === 'brainfeed' ? BRAINFEED_NEUX_PER_QUESTION : NEUX_PER_OBJECTIVE_QUESTION,
+    p_sub_price: feature === 'brainfeed' ? BRAINFEED_NEUX_PER_QUESTION : NEUX_PER_SUBJECTIVE_QUESTION
   });
   if (error) {
     if (reasonOf(error) === 'NO_RESERVATION') return { refund: 0, balance: await getNeuxBalance(userId) };
