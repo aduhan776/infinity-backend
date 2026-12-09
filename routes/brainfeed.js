@@ -348,7 +348,21 @@ router.post('/api/brainfeed/questions-by-ids', requireAuth, async (req, res) => 
 
     if (poolErr) throw poolErr;
 
-    res.json({ success: true, questions: poolRows || [] });
+    // Mark the ones this student has saved to their Library, so Revise can
+    // show "Saved" instead of "Save". Best-effort: a failure here only
+    // costs the badge, never the questions themselves.
+    let savedIds = new Set();
+    const { data: savedRows, error: savedErr } = await supabase
+      .from('attempts_ledger')
+      .select('question_id')
+      .eq('student_id', studentId)
+      .eq('saved', true)
+      .in('question_id', safeIds);
+    if (savedErr) console.warn("⚠️ BrainFeed saved-flag lookup failed:", savedErr.message);
+    else savedIds = new Set((savedRows || []).map(r => String(r.question_id)));
+
+    const questions = (poolRows || []).map(q => ({ ...q, saved: savedIds.has(String(q.id)) }));
+    res.json({ success: true, questions });
 
   } catch (error) {
     console.error("❌ BrainFeed Questions-By-Ids Fetch Error:", error);
