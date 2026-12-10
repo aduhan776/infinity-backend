@@ -681,7 +681,7 @@ router.get('/api/pool/taxonomy', requireAuth, async (req, res) => {
         chapters: (meta.taxBySubject.get(s.subject) || [])
           .slice()
           .sort((a, b) => a.topic.localeCompare(b.topic) || a.sort_order - b.sort_order)
-          .map(c => ({ id: c.id, topic: c.topic, subtopic: c.subtopic, levels: c.levels }))
+          .map(c => ({ id: c.id, topic: c.topic, subtopic: c.subtopic, levels: c.levels, focusTags: c.focus_tags || [] }))
       }));
     res.json({ success: true, subjects });
   } catch (error) {

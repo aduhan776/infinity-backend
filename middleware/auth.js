@@ -30,3 +30,26 @@ export async function requireAuth(req, res, next) {
     return res.status(401).json({ success: false, error: "Authentication check failed." });
   }
 }
+
+// 🛡️ ADMIN CHECK — use AFTER requireAuth.
+// Reads profiles.is_admin for the verified user straight from the DB (service
+// role). Nothing the browser sends is trusted; users cannot edit is_admin
+// themselves (profiles column lock, 7 Dec). Not cached, so turning is_admin
+// off takes effect on the very next request.
+export async function requireAdmin(req, res, next) {
+  try {
+    const { data, error } = await supabase
+      .from('profiles')
+      .select('is_admin')
+      .eq('id', req.verifiedUserId)
+      .maybeSingle();
+    if (error) throw error;
+    if (data?.is_admin !== true) {
+      return res.status(403).json({ success: false, error: "Admins only." });
+    }
+    next();
+  } catch (err) {
+    console.error("Admin check error:", err);
+    return res.status(500).json({ success: false, error: "Admin check failed." });
+  }
+}

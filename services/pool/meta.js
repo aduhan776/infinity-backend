@@ -15,7 +15,7 @@ export async function getPoolMeta() {
     try {
       const [subjectsRes, taxonomyRes, syllabusRes] = await Promise.all([
         supabase.from('subjects').select('subject, subject_group, pool_enabled, question_language, sort_order'),
-        supabase.from('taxonomy').select('id, subject_group, subject, topic, subtopic, levels, saturated_at, sort_order').range(0, 4999),
+        supabase.from('taxonomy').select('id, subject_group, subject, topic, subtopic, levels, saturated_at, sort_order, focus_tags').range(0, 4999),
         supabase.from('exam_syllabus').select('exam_pattern_id, section_key, subject, weight, level, exclude_subtopics').range(0, 9999)
       ]);
       if (subjectsRes.error) throw subjectsRes.error;
