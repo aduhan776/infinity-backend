@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { supabase } from '../lib/supabase.js';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
 import { createPerMinuteRateLimit } from '../middleware/rateLimit.js';
-import { getPoolMeta } from '../services/pool/meta.js';
+import { getPoolMeta, invalidatePoolMeta } from '../services/pool/meta.js';
 import { UUID_RE, applyLatexSafetyNet, isLikelyDuplicate } from '../services/textUtils.js';
 
 // ======================================================================
@@ -24,6 +24,9 @@ import { UUID_RE, applyLatexSafetyNet, isLikelyDuplicate } from '../services/tex
 //                                 reserve, one import per chapter at a time)
 //   GET  /api/admin/pool/review   Gemini-made questions no admin has checked
 //   POST /api/admin/pool/review   approve / edit / remove one of them
+//   POST /api/admin/pool/focus-tags  set a chapter's focus-tag list (set it
+//                                 BEFORE importing that chapter: tags are
+//                                 only added to questions at import)
 //
 // Question shape sent by the frontend:
 //   { question, options: [4 strings], correctOptionIndex (0-3),
@@ -388,6 +391,41 @@ router.post('/api/admin/pool/review', ...guard, async (req, res) => {
   } catch (error) {
     console.error("❌ Admin review action error:", error);
     res.status(500).json({ success: false, error: "Could not update this question." });
+  }
+});
+
+// ----------------------------------------------------------------------
+// Chapter focus tags. Tags are trimmed, lower-cased, de-duplicated.
+// Removing a tag also removes it from the chapter's questions.
+const MAX_FOCUS_TAGS = 12;
+const MAX_TAG_CHARS = 40;
+
+router.post('/api/admin/pool/focus-tags', ...guard, async (req, res) => {
+  try {
+    const { subtopicId, tags } = req.body || {};
+    const meta = await getPoolMeta();
+    const chapter = meta.taxById.get(Number(subtopicId));
+    if (!chapter) return res.status(400).json({ success: false, error: 'Chapter not found.' });
+    if (!Array.isArray(tags)) return res.status(400).json({ success: false, error: 'tags must be a list.' });
+
+    const clean = [...new Set(tags.map(t => String(t ?? '').replace(/\s+/g, ' ').trim().toLowerCase()).filter(Boolean))];
+    if (clean.length > MAX_FOCUS_TAGS) return res.status(400).json({ success: false, error: `At most ${MAX_FOCUS_TAGS} tags per chapter.` });
+    if (clean.some(t => t.length > MAX_TAG_CHARS)) return res.status(400).json({ success: false, error: `Keep each tag under ${MAX_TAG_CHARS} characters.` });
+
+    const { data, error } = await supabase.rpc('admin_set_focus_tags', { p_subtopic: chapter.id, p_tags: clean });
+    if (error) throw error;
+    invalidatePoolMeta();
+    const row = (data || [])[0] || {};
+    console.log(`🏷️ Focus tags for chapter ${chapter.id}: [${clean.join(', ')}]`);
+    res.json({
+      success: true,
+      focusTags: row.focus_tags || clean,
+      untaggedQuestions: row.untagged_questions || 0,
+      tagsRemovedFrom: row.tags_removed_from || 0
+    });
+  } catch (error) {
+    console.error("❌ Admin focus tags error:", error);
+    res.status(500).json({ success: false, error: "Could not save the tags." });
   }
 });
 

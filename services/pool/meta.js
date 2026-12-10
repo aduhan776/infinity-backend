@@ -53,6 +53,12 @@ export async function getPoolMeta() {
   return poolMetaCache.loading;
 }
 
+// Drop the cached copy so the next request reloads it (used after an admin
+// edits a chapter's focus tags, so the change shows up at once).
+export function invalidatePoolMeta() {
+  poolMetaCache = { meta: null, loadedAt: 0, loading: null };
+}
+
 // Same rule as the SQL function norm_alias: lowercase, trim, no spaces/hyphens.
 export function normAlias(text) {
   return String(text || '').trim().toLowerCase().replace(/[\s-]+/g, '');
