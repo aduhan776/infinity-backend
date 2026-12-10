@@ -19,9 +19,14 @@ import { applyLatexSafetyNet, isLikelyDuplicate } from '../textUtils.js';
 //                  + level -> chapters the student has seen least, spread
 //                  across topics.
 //        practice: the chapter ids / subjects the student chose.
-//   2. Pool first: never-attempted questions, least-served first.
+//   2. Pool first: never-attempted questions — MAIN tier before RESERVE,
+//      least-served first. A reserve question that gets served is promoted
+//      to main (served_count = chapter's main median + 1) inside
+//      pick_pool_questions. Admins fill main up to 50 per chapter + level
+//      and the rest goes to reserve (Pool Import tool).
 //   3. Shortfall -> Gemini writes questions for exactly those chapters
-//      (several chapters per call), saved with the chapter tag.
+//      (several chapters per call), saved with the chapter tag, straight
+//      into main (source 'gemini', served_count = chapter median + 1).
 //   4. Still short (Gemini failed, or chapter marked saturated) ->
 //      wrongly-answered questions come back as revision.
 //   Current Affairs (subjects.pool_enabled = false) is always freshly
@@ -30,7 +35,8 @@ import { applyLatexSafetyNet, isLikelyDuplicate } from '../textUtils.js';
 //   Hindi subject is generated in Hindi (subjects.question_language).
 //
 // Heavy lifting lives in Postgres functions (backend-only, service role):
-//   match_topic, user_subtopic_seen, pick_pool_questions, record_attempts.
+//   match_topic, user_subtopic_seen, pick_pool_questions, record_attempts,
+//   pool_served_medians.
 // ======================================================================
 
 // 25 = one Gemini call per 25-question batch from the frontend (fewer calls
@@ -264,8 +270,24 @@ async function generateAndSave({ entries, qType, meta, origin }) {
     });
   }
 
+  // Pool rows start at the chapter's median served_count (+1 for this serve)
+  // so a fresh question slots into the middle of the serving line instead of
+  // jumping to the front for every other student. Best-effort: on error the
+  // row just starts at 1, as before.
+  const medianByChapter = new Map();
+  const poolChapters = wanted.filter(e => e.poolable && e.chapter && accepted.get(e.key).length);
+  if (poolChapters.length) {
+    const { data: medRows, error: medErr } = await supabase.rpc('pool_served_medians', {
+      p_alloc: poolChapters.map(e => ({ subtopic_id: e.chapter.id, level: e.level })),
+      p_type: qType
+    });
+    if (medErr) console.warn("⚠️ pool_served_medians failed, new rows start at 1:", medErr.message);
+    for (const m of medRows || []) medianByChapter.set(`${m.subtopic_id}:${m.level}`, m.median_served);
+  }
+
   const inserts = [];
   for (const e of wanted) {
+    const median = e.poolable && e.chapter ? (medianByChapter.get(`${e.chapter.id}:${e.level}`) || 0) : 0;
     for (const q of accepted.get(e.key)) {
       inserts.push({
         target_exam: 'ALL',
@@ -280,8 +302,10 @@ async function generateAndSave({ entries, qType, meta, origin }) {
         origin_note: origin,
         subtopic_id: e.chapter ? e.chapter.id : null,
         level: e.level,
-        served_count: 1,
-        is_active: e.poolable
+        served_count: median + 1,
+        is_active: e.poolable,
+        tier: 'main',      // served right now -> main, never reserve
+        source: 'gemini'
       });
     }
   }
