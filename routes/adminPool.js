@@ -491,7 +491,7 @@ router.post('/api/admin/pool/review', ...guard, async (req, res) => {
 // Chapter focus tags. Tags are trimmed, lower-cased, de-duplicated.
 // Removing a tag also removes it from the chapter's questions.
 const MAX_FOCUS_TAGS = 12;
-const MAX_TAG_CHARS = 40;
+const MAX_TAG_CHARS = 100;
 
 router.post('/api/admin/pool/focus-tags', ...guard, async (req, res) => {
   try {
@@ -503,7 +503,7 @@ router.post('/api/admin/pool/focus-tags', ...guard, async (req, res) => {
 
     const clean = cleanFocusTags(tags);
     if (clean.length > MAX_FOCUS_TAGS) return res.status(400).json({ success: false, error: `At most ${MAX_FOCUS_TAGS} tags per chapter.` });
-    if (clean.some(t => t.length > MAX_TAG_CHARS)) return res.status(400).json({ success: false, error: `Keep each tag under ${MAX_TAG_CHARS} characters.` });
+    if (clean.some(t => t.length > MAX_TAG_CHARS)) return res.status(400).json({ success: false, error: `Keep each tag to ${MAX_TAG_CHARS} characters or fewer.` });
 
     const { data, error } = await supabase.rpc('admin_set_focus_tags', { p_subtopic: chapter.id, p_tags: clean });
     if (error) throw error;
