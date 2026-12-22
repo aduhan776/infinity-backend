@@ -3,7 +3,7 @@ import { supabase } from '../lib/supabase.js';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
 import { createPerMinuteRateLimit } from '../middleware/rateLimit.js';
 import { getPoolMeta, invalidatePoolMeta } from '../services/pool/meta.js';
-import { UUID_RE, applyLatexSafetyNet, isLikelyDuplicate } from '../services/textUtils.js';
+import { UUID_RE, applyLatexSafetyNet, isSimilarEnough, questionWordSet, wordSetSimilarity } from '../services/textUtils.js';
 
 // ======================================================================
 // 🗂️ ADMIN — POOL IMPORT + GEMINI REVIEW (Step 6, Pool Import tool)
@@ -30,19 +30,33 @@ import { UUID_RE, applyLatexSafetyNet, isLikelyDuplicate } from '../services/tex
 //
 // Question shape sent by the frontend:
 //   { question, options: [4 strings], correctOptionIndex (0-3),
-//     explanation?, tags?: [strings from the chapter's focus_tags] }
+//     explanation?, tags?: [strings from the chapter's focus_tags],
+//     ref?: the page's own id for this question,
+//     decisions?: { "<match key>": "both" | "new" } }
+//
+// Duplicates (22 Dec 2026) — compared only inside the question's own chapter:
+//   status 'skip'    exactly the same question (text, options, answer) is
+//                    already there -> never saved, the page can show it
+//   status 'decide'  85%+ of the words match -> not saved until the admin has
+//                    decided every match: "both" = keep both, "new" = the new
+//                    one replaces the old one (keeping only the old one = the
+//                    page simply does not send the new question)
+//   status 'error'   something is wrong with the question itself
+//   status 'ok'      will be saved
+// Many chapters in one file: the page sends one check / import per chapter.
 // ======================================================================
 
 const router = Router();
 
 const MAIN_TARGET = 50;           // main questions per chapter + level
-const MAX_IMPORT_BATCH = 100;     // questions per check/import request
+const MAX_IMPORT_BATCH = 200;     // questions per check/import request (one chapter + level)
+const MAX_MATCHES_SHOWN = 5;      // similar questions returned per question
 const REVIEW_PAGE_SIZE = 20;
 const MAX_QUESTION_CHARS = 4000;
 const MAX_OPTION_CHARS = 1000;
 const MAX_EXPLANATION_CHARS = 6000;
 
-const adminRate = createPerMinuteRateLimit('admin-pool', 60);
+const adminRate = createPerMinuteRateLimit('admin-pool', 150);
 const guard = [requireAuth, requireAdmin, adminRate];
 
 // Plain-language reasons the import page can show as they are.
@@ -51,8 +65,8 @@ const REASONS = {
   options_not_4: 'Needs exactly 4 non-empty options',
   answer_missing: 'Correct answer missing',
   too_long: 'Text too long',
-  duplicate_pool: 'Already in the pool (duplicate)',
-  duplicate_batch: 'Same as another question in this batch',
+  duplicate_exact: 'Exactly the same question is already there',
+  duplicate_similar: 'Very similar to another question — needs your decision',
   no_explanation: 'No explanation',
   same_options: 'Two options have the same text',
   unknown_tags: 'Some tags are not in this chapter\'s list and will be dropped'
@@ -65,7 +79,8 @@ function cleanText(value) {
 // Normalises one incoming question and lists what is wrong with it.
 // errors   -> question is NOT saved
 // warnings -> saved, but the admin should look
-function inspectQuestion(raw, chapter) {
+// extraTags: tags the page will save for this chapter just before importing.
+function inspectQuestion(raw, chapter, extraTags = []) {
   const rawIndex = raw?.correctOptionIndex ?? raw?.correct ?? null;
   const parsedIndex = rawIndex === null || rawIndex === '' ? NaN : Number(rawIndex);
   let q = {
@@ -90,7 +105,7 @@ function inspectQuestion(raw, chapter) {
 
   if (!q.explanation) warnings.push('no_explanation');
   if (new Set(q.options.map(o => o.toLowerCase())).size < q.options.length) warnings.push('same_options');
-  const allowed = new Set((chapter.focus_tags || []).map(t => t.toLowerCase()));
+  const allowed = new Set([...(chapter.focus_tags || []), ...extraTags].map(t => t.toLowerCase()));
   const goodTags = q.tags.filter(t => allowed.has(t));
   if (goodTags.length < q.tags.length) warnings.push('unknown_tags');
   q.tags = goodTags;
@@ -118,7 +133,7 @@ async function resolveChapter(subtopicId, level) {
 async function loadChapterQuestions(subtopicId) {
   const { data, error } = await supabase
     .from('question_pool')
-    .select('question_text, options')
+    .select('id, level, tier, is_active, attempt_users, question_text, options, correct_option_index, explanation, tags')
     .eq('subtopic_id', subtopicId)
     .eq('type', 'Objective')
     .limit(10000);
@@ -139,28 +154,90 @@ async function mainCount(subtopicId, level) {
   return count || 0;
 }
 
+// Identical text, same set of options and same correct option (spacing and
+// option order do not matter). A different answer is NOT identical: the admin
+// has to see that pair.
+const squash = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
+function exactKey(question, options, correctIndex) {
+  const opts = (Array.isArray(options) ? options : []).map(squash);
+  return JSON.stringify([squash(question), [...opts].sort(), opts[correctIndex] ?? null]);
+}
+
 // Runs every check on a batch. Returns one result per input question, in order.
-async function analyseBatch(chapter, questions) {
-  const existing = await loadChapterQuestions(chapter.id);
-  const accepted = []; // shapes accepted earlier in this batch
-  return questions.map((raw, index) => {
-    const { q, errors, warnings } = inspectQuestion(raw, chapter);
-    if (!errors.length) {
-      const shape = { question: q.question, options: q.options };
-      if (isLikelyDuplicate(shape, existing)) errors.push('duplicate_pool');
-      else if (isLikelyDuplicate(shape, accepted)) errors.push('duplicate_batch');
-      else accepted.push({ question_text: q.question, options: q.options });
+async function analyseBatch(chapter, questions, extraTags = []) {
+  const existing = (await loadChapterQuestions(chapter.id)).map(row => ({
+    key: `pool:${row.id}`,
+    source: 'pool',
+    id: row.id,
+    level: row.level,
+    tier: row.tier,
+    active: row.is_active,
+    attemptedBy: row.attempt_users,
+    question: {
+      question: row.question_text, options: row.options || [], correctOptionIndex: row.correct_option_index,
+      explanation: row.explanation || '', tags: row.tags || []
     }
-    return { index, ok: errors.length === 0, errors, warnings, question: q };
+  }));
+  const candidates = existing.map(entry => ({
+    entry,
+    words: questionWordSet(entry.question.question, entry.question.options),
+    exact: exactKey(entry.question.question, entry.question.options, entry.question.correctOptionIndex)
+  }));
+
+  return questions.map((raw, index) => {
+    const { q, errors, warnings } = inspectQuestion(raw, chapter, extraTags);
+    const ref = String(raw?.ref ?? `i${index}`).slice(0, 80);
+    const base = { index, ref, warnings, question: q, matches: [], replaceIds: [] };
+    if (errors.length) return { ...base, status: 'error', errors };
+
+    const words = questionWordSet(q.question, q.options);
+    const exact = exactKey(q.question, q.options, q.correctOptionIndex);
+    const same = candidates.find(c => c.exact === exact);
+    if (same) return { ...base, status: 'skip', errors: ['duplicate_exact'], matches: [{ ...same.entry, percent: 100 }] };
+
+    const similar = candidates
+      .map(c => ({ entry: c.entry, ratio: wordSetSimilarity(words, c.words) }))
+      .filter(c => isSimilarEnough(c.ratio))
+      .sort((x, y) => y.ratio - x.ratio);
+
+    // Later questions of this batch are compared with this one too.
+    candidates.push({ entry: { key: `file:${ref}`, source: 'file', ref, index, question: q }, words, exact });
+
+    // Only matches found here count, so a decision can never touch any other question.
+    const decisions = raw?.decisions && typeof raw.decisions === 'object' ? raw.decisions : {};
+    const choice = (entry) => {
+      const c = Object.hasOwn(decisions, entry.key) ? decisions[entry.key] : null;
+      return c === 'both' || (c === 'new' && entry.source === 'pool') ? c : null;
+    };
+    const open = similar.filter(c => !choice(c.entry));
+    return {
+      ...base,
+      status: open.length ? 'decide' : 'ok',
+      errors: open.length ? ['duplicate_similar'] : [],
+      // Undecided first, so they are never cut off by the limit.
+      matches: [...open, ...similar.filter(c => choice(c.entry))]
+        .slice(0, MAX_MATCHES_SHOWN)
+        .map(c => ({ ...c.entry, percent: Math.min(99, Math.round(c.ratio * 100)), decision: choice(c.entry) })),
+      replaceIds: similar.filter(c => choice(c.entry) === 'new').map(c => c.entry.id)
+    };
   });
 }
 
+function cleanFocusTags(tags) {
+  return [...new Set((Array.isArray(tags) ? tags : [])
+    .map(t => String(t ?? '').replace(/\s+/g, ' ').trim().toLowerCase()).filter(Boolean))];
+}
+
 function readBatchBody(body) {
-  const { subtopicId, level, questions } = body || {};
+  const { subtopicId, level, questions, focusTags, originNote } = body || {};
   if (!Number.isInteger(Number(subtopicId))) return { error: 'subtopicId is required.' };
   if (!Array.isArray(questions) || questions.length === 0) return { error: 'No questions sent.' };
   if (questions.length > MAX_IMPORT_BATCH) return { error: `Send at most ${MAX_IMPORT_BATCH} questions at a time.` };
-  return { subtopicId: Number(subtopicId), level, questions };
+  return {
+    subtopicId: Number(subtopicId), level, questions,
+    focusTags: cleanFocusTags(focusTags),
+    originNote: /^[a-z0-9_]{3,40}$/.test(String(originNote || '')) ? originNote : null
+  };
 }
 
 const describe = (codes) => codes.map(c => ({ code: c, message: REASONS[c] || c }));
@@ -187,19 +264,26 @@ router.post('/api/admin/pool/check', ...guard, async (req, res) => {
     if (chapterError) return res.status(400).json({ success: false, error: chapterError });
 
     const [results, currentMain] = await Promise.all([
-      analyseBatch(chapter, body.questions),
+      analyseBatch(chapter, body.questions, body.focusTags),
       mainCount(chapter.id, level)
     ]);
 
-    // Where each clean question would land if imported now.
-    let slot = currentMain;
+    // Where each clean question would land if imported now. Old main questions
+    // that are being replaced free their place first.
+    const replaced = new Map(results.filter(r => r.status === 'ok')
+      .flatMap(r => r.matches.filter(m => m.decision === 'new')).map(m => [m.id, m]));
+    let slot = currentMain - [...replaced.values()].filter(m => m.active && m.tier === 'main' && m.level === level).length;
     const out = results.map(r => {
       let tier = null;
-      if (r.ok) { slot += 1; tier = slot <= MAIN_TARGET ? 'main' : 'reserve'; }
+      const ok = r.status === 'ok';
+      if (ok) { slot += 1; tier = slot <= MAIN_TARGET ? 'main' : 'reserve'; }
       return {
         index: r.index,
-        ok: r.ok,
+        ref: r.ref,
+        ok,
+        status: r.status,
         tier,
+        matches: r.matches,
         errors: describe(r.errors),
         warnings: describe(r.warnings),
         question: r.question
@@ -234,12 +318,14 @@ router.post('/api/admin/pool/import', ...guard, async (req, res) => {
     if (chapterError) return res.status(400).json({ success: false, error: chapterError });
 
     const results = await analyseBatch(chapter, body.questions);
-    const clean = results.filter(r => r.ok);
-    const skipped = results.filter(r => !r.ok).map(r => ({ index: r.index, errors: describe(r.errors) }));
+    const clean = results.filter(r => r.status === 'ok');
+    const skipped = results.filter(r => r.status !== 'ok')
+      .map(r => ({ index: r.index, status: r.status, errors: describe(r.errors), matches: r.matches }));
 
     let saved = [];
+    let replaced = { deleted: 0, disabled: 0 };
     if (clean.length) {
-      const { data, error } = await supabase.rpc('admin_import_questions', {
+      const { data, error } = await supabase.rpc('admin_import_with_replace', {
         p_admin: req.verifiedUserId,
         p_subtopic: chapter.id,
         p_level: level,
@@ -251,22 +337,29 @@ router.post('/api/admin/pool/import', ...guard, async (req, res) => {
           explanation: r.question.explanation,
           tags: r.question.tags
         })),
-        p_main_target: MAIN_TARGET
+        p_main_target: MAIN_TARGET,
+        p_replace: [...new Set(clean.flatMap(r => r.replaceIds))],
+        p_origin: body.originNote
       });
       if (error) {
         const code = String(error.message || '').match(/IMPORT_[A-Z_]+/)?.[0];
+        if (code === 'IMPORT_ALREADY_SAVED' || code === 'IMPORT_REPLACE_GONE') {
+          return res.status(409).json({ success: false, error: 'This chapter changed since the check. Press Re-check, then save again. Nothing was saved.' });
+        }
         if (code) return res.status(400).json({ success: false, error: `Import refused (${code}).` });
         throw error;
       }
-      saved = data || [];
+      saved = data?.saved || [];
+      replaced = { deleted: data?.deleted || 0, disabled: data?.disabled || 0 };
     }
 
-    console.log(`🗂️ Admin import: ${saved.length} saved (${saved.filter(s => s.tier === 'main').length} main) to chapter ${chapter.id} L${level}, ${skipped.length} skipped`);
+    console.log(`🗂️ Admin import: ${saved.length} saved (${saved.filter(s => s.tier === 'main').length} main) to chapter ${chapter.id} L${level}, ${skipped.length} skipped, ${replaced.deleted + replaced.disabled} replaced`);
     res.json({
       success: true,
       saved: saved.length,
       toMain: saved.filter(s => s.tier === 'main').length,
       toReserve: saved.filter(s => s.tier === 'reserve').length,
+      replaced,
       skipped,
       savedIndexes: clean.map(r => r.index)
     });
@@ -408,7 +501,7 @@ router.post('/api/admin/pool/focus-tags', ...guard, async (req, res) => {
     if (!chapter) return res.status(400).json({ success: false, error: 'Chapter not found.' });
     if (!Array.isArray(tags)) return res.status(400).json({ success: false, error: 'tags must be a list.' });
 
-    const clean = [...new Set(tags.map(t => String(t ?? '').replace(/\s+/g, ' ').trim().toLowerCase()).filter(Boolean))];
+    const clean = cleanFocusTags(tags);
     if (clean.length > MAX_FOCUS_TAGS) return res.status(400).json({ success: false, error: `At most ${MAX_FOCUS_TAGS} tags per chapter.` });
     if (clean.some(t => t.length > MAX_TAG_CHARS)) return res.status(400).json({ success: false, error: `Keep each tag under ${MAX_TAG_CHARS} characters.` });
 

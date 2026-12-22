@@ -193,5 +193,21 @@ export function isLikelyDuplicate(newQuestion, existingEntries) {
   return false;
 }
 
+// ----------------------------------------------------------------------
+// Same rule as isLikelyDuplicate, split up for the Pool Import page, which
+// needs to know WHICH question matched and how closely (the admin then
+// decides by hand). Word sets are built once per question and reused.
+export function questionWordSet(question, options) {
+  return new Set(normalizeToWords(`${question || ""} ${(Array.isArray(options) ? options : []).join(" ")}`));
+}
+
+export function wordSetSimilarity(setA, setB) {
+  // Sizes this far apart can never reach the threshold: skip the counting.
+  if (Math.min(setA.size, setB.size) < SIMILARITY_THRESHOLD * Math.max(setA.size, setB.size)) return 0;
+  return wordOverlapRatio(setA, setB);
+}
+
+export const isSimilarEnough = (ratio) => ratio >= SIMILARITY_THRESHOLD;
+
 // One UUID check for every route (was two copies: UUID_RE and UUID_RE).
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
