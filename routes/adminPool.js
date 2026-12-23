@@ -490,7 +490,9 @@ router.post('/api/admin/pool/review', ...guard, async (req, res) => {
 // ----------------------------------------------------------------------
 // Chapter focus tags. Tags are trimmed, lower-cased, de-duplicated.
 // Removing a tag also removes it from the chapter's questions.
-const MAX_FOCUS_TAGS = 12;
+// 30: besides its own tags, a chapter lists cross-chapter topic tags ("amendments")
+// and, for umbrella chapters, the names of other chapters. Same limit in the frontend.
+const MAX_FOCUS_TAGS = 30;
 const MAX_TAG_CHARS = 100;
 
 router.post('/api/admin/pool/focus-tags', ...guard, async (req, res) => {
