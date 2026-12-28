@@ -1,104 +1,26 @@
-import { supabase } from '../../lib/supabase.js';
 import { getExamPatternIndex } from '../examPatterns.js';
 import { UUID_RE } from '../textUtils.js';
-import { fallbackSyllabusForSection, shuffleInPlace } from './meta.js';
+import { fallbackSyllabusForSection } from './meta.js';
 
 // ----------------------------------------------------------------------
-// Allocation helpers
-// ----------------------------------------------------------------------
-
-// Splits `total` across items by weight (largest remainder, random tie-break).
-function splitByWeight(total, items) {
-  const result = new Map(items.map(i => [i.key, 0]));
-  const weightSum = items.reduce((s, i) => s + i.weight, 0);
-  if (total <= 0 || weightSum <= 0) return result;
-
-  const parts = items.map(i => {
-    const exact = (total * i.weight) / weightSum;
-    return { key: i.key, base: Math.floor(exact), frac: exact - Math.floor(exact), tie: Math.random() };
-  });
-  let left = total - parts.reduce((s, p) => s + p.base, 0);
-  parts.sort((a, b) => (b.frac - a.frac) || (a.tie - b.tie));
-  for (const p of parts) {
-    result.set(p.key, p.base + (left > 0 ? 1 : 0));
-    if (left > 0) left--;
-  }
-  return result;
-}
-
-// Least-seen chapters first; within the same "seen" count, chapters are
-// interleaved topic by topic (random order) so a test is spread out.
-function orderChapters(chapters, seenMap) {
-  const bySeen = new Map();
-  for (const c of chapters) {
-    const seen = seenMap.get(c.id) || 0;
-    if (!bySeen.has(seen)) bySeen.set(seen, []);
-    bySeen.get(seen).push(c);
-  }
-  const ordered = [];
-  for (const seen of [...bySeen.keys()].sort((a, b) => a - b)) {
-    const byTopic = new Map();
-    for (const c of bySeen.get(seen)) {
-      if (!byTopic.has(c.topic)) byTopic.set(c.topic, []);
-      byTopic.get(c.topic).push(c);
-    }
-    const buckets = shuffleInPlace([...byTopic.values()].map(b => shuffleInPlace(b)));
-    let added = true;
-    while (added) {
-      added = false;
-      for (const b of buckets) {
-        if (b.length) { ordered.push(b.shift()); added = true; }
-      }
-    }
-  }
-  return ordered;
-}
-
-// Gives n questions to chapters in order (one each, then a second round...).
-function allocateToChapters(chapters, n, seenMap) {
-  const ordered = orderChapters(chapters, seenMap);
-  const counts = new Map();
-  for (let i = 0; i < n && ordered.length; i++) {
-    const c = ordered[i % ordered.length];
-    counts.set(c.id, (counts.get(c.id) || 0) + 1);
-  }
-  return ordered.filter(c => counts.has(c.id)).map(c => ({ chapter: c, n: counts.get(c.id) }));
-}
-
-// How many questions the student has attempted per chapter. Questions already
-// served earlier in THIS build (excludeIds) count as seen too, so batch 2 of
-// a long paper doesn't go back to the same chapters as batch 1.
-export async function loadSeenMap(studentId, chapterIds, excludeIds) {
-  const seenMap = new Map();
-  if (!chapterIds.length) return seenMap;
-
-  const [seenRes, servedRes] = await Promise.all([
-    supabase.rpc('user_subtopic_seen', { p_student: studentId, p_subtopic_ids: chapterIds }),
-    excludeIds.length
-      ? supabase.from('question_pool').select('subtopic_id').in('id', excludeIds)
-      : Promise.resolve({ data: [], error: null })
-  ]);
-  if (seenRes.error) throw seenRes.error;
-  if (servedRes.error) throw servedRes.error;
-
-  for (const r of seenRes.data || []) seenMap.set(r.subtopic_id, r.seen);
-  for (const r of servedRes.data || []) {
-    if (r.subtopic_id) seenMap.set(r.subtopic_id, (seenMap.get(r.subtopic_id) || 0) + 1);
-  }
-  return seenMap;
-}
-
-// ----------------------------------------------------------------------
-// Plan builders
+// WHAT a request may be built from: its "scope".
+//   {
+//     subjects: [{ subject, weight, chapters: [{ chapter, level }] }],
+//     focusTag: null | tag             only one chapter, this tag first ("cube")
+//     cross:    null | { tag, label }  only questions of this topic ("battles")
+//   }
+// HOW MANY come from each topic, chapter and tag is worked out in
+// serving.js (rules in shares.js).
 // ----------------------------------------------------------------------
 
 function chapterLevel(chapter, wantedLevel) {
-  const levels = Array.isArray(chapter.levels) ? chapter.levels : [1];
+  const levels = Array.isArray(chapter.levels) && chapter.levels.length ? chapter.levels : [1];
   return levels.includes(wantedLevel) ? wantedLevel : Math.min(...levels);
 }
 
-// Mock: one section of an exam pattern.
-export async function buildMockGroups({ examPatternId, sectionKey, count, meta }) {
+// Mock: one section of an exam pattern. The exam's own subject weights decide
+// how the section is shared over its subjects.
+export async function buildMockScope({ examPatternId, sectionKey, meta }) {
   if (!UUID_RE.test(String(examPatternId || ''))) return { error: "Exam pattern missing." };
   const index = await getExamPatternIndex();
   const pattern = index.byId.get(examPatternId);
@@ -112,43 +34,71 @@ export async function buildMockGroups({ examPatternId, sectionKey, count, meta }
   if (!syllabus.length) return { notAvailable: true, error: `Practice is not available for "${section.name}" yet.` };
 
   // Drop subjects that have no chapter at the required level.
-  const usable = syllabus
+  const subjects = syllabus
     .map(r => {
       const level = Number(r.level) === 2 ? 2 : 1;
       const excluded = new Set(r.exclude_subtopics || []);
       const chapters = (meta.taxBySubject.get(r.subject) || [])
-        .filter(c => (c.levels || []).includes(level) && !excluded.has(c.id));
-      return { subject: r.subject, weight: Number(r.weight) || 1, level, chapters };
+        .filter(c => (c.levels || []).includes(level) && !excluded.has(c.id))
+        .map(chapter => ({ chapter, level }));
+      return { subject: r.subject, weight: Number(r.weight) || 1, chapters };
     })
-    .filter(g => g.chapters.length);
-  if (!usable.length) return { notAvailable: true, error: `Practice is not available for "${section.name}" yet.` };
+    .filter(s => s.chapters.length);
+  if (!subjects.length) return { notAvailable: true, error: `Practice is not available for "${section.name}" yet.` };
 
-  const split = splitByWeight(count, usable.map(g => ({ key: g.subject, weight: g.weight })));
-  return {
-    groups: usable.map(g => ({ ...g, n: split.get(g.subject) || 0 })).filter(g => g.n > 0)
-  };
+  return { scope: { subjects, focusTag: null, cross: null } };
 }
 
-// Practice: chapter ids and/or whole subjects chosen by the student.
+// Practice: what the student chose in the topic box.
+//   subtopicIds  chapters (one chapter, a topic, a whole subject ...)
+//   subjects     whole subjects
+//   focusTag     with exactly one chapter: a part of it ("cube")
+//   crossTopic   { subject, tag }: a topic across chapters ("battles")
 // levelBySubject (optional): from the student's chosen exam, see
 // levelsForExamPattern. Subjects not in it use `level`.
-export function buildPracticeGroups({ subtopicIds, subjects, level, levelBySubject, count, meta }) {
+export function buildPracticeScope({ subtopicIds, subjects, focusTag, crossTopic, level, levelBySubject, meta }) {
   const levelFor = (subject) => levelBySubject?.get(subject) ?? level;
+  const atLevel = (c) => (c.levels || []).includes(levelFor(c.subject));
+
+  const topic = crossTopic
+    ? meta.crossTopics.find(t => t.subject === crossTopic.subject && t.tag === crossTopic.tag)
+    : null;
+
   const chosen = new Map();
-  for (const id of subtopicIds) {
-    const c = meta.taxById.get(id);
-    if (c) chosen.set(c.id, c);
-  }
-  for (const s of subjects) {
-    for (const c of meta.taxBySubject.get(s) || []) {
-      if ((c.levels || []).includes(levelFor(s))) chosen.set(c.id, c);
+  if (topic) {
+    for (const c of topic.chapters) chosen.set(c.id, c);
+  } else {
+    for (const id of subtopicIds) {
+      const c = meta.taxById.get(id);
+      if (c) chosen.set(c.id, c);
+    }
+    for (const s of subjects) {
+      for (const c of meta.taxBySubject.get(s) || []) if (atLevel(c)) chosen.set(c.id, c);
     }
   }
   if (!chosen.size) return { error: "No valid chapter selected." };
 
-  // One group; every chosen chapter counts equally.
+  // "Mathematics" for an SSC student must not bring in chapters that exist only
+  // for the higher level (calculus, matrices ...). Someone who asks for just
+  // such a chapter still gets it, at the level it has.
+  let chapters = [...chosen.values()];
+  const fitting = chapters.filter(atLevel);
+  if (fitting.length) chapters = fitting;
+
+  const bySubject = new Map();
+  for (const chapter of chapters) {
+    if (!bySubject.has(chapter.subject)) bySubject.set(chapter.subject, []);
+    bySubject.get(chapter.subject).push({ chapter, level: chapterLevel(chapter, levelFor(chapter.subject)) });
+  }
+
+  const only = chapters.length === 1 ? chapters[0] : null;
   return {
-    groups: [{ subject: null, level, levelBySubject, chapters: [...chosen.values()], n: count }]
+    scope: {
+      // Several subjects ("science"): each counts by its number of chapters.
+      subjects: [...bySubject].map(([subject, list]) => ({ subject, weight: list.length, chapters: list })),
+      focusTag: !topic && only && (meta.ownTags.get(only.id) || []).includes(focusTag) ? focusTag : null,
+      cross: topic ? { tag: topic.tag, label: topic.label } : null
+    }
   };
 }
 
@@ -169,27 +119,4 @@ export function levelsForExamPattern(examPatternId, meta) {
     }
   }
   return levels.size ? levels : null;
-}
-
-export function groupsToPlan(groups, seenMap) {
-  const plan = [];
-  for (const g of groups) {
-    for (const { chapter, n } of allocateToChapters(g.chapters, g.n, seenMap)) {
-      plan.push({
-        key: `c${chapter.id}`,
-        chapter,
-        direct: null,
-        subject: chapter.subject,
-        level: chapterLevel(chapter, g.levelBySubject?.get(chapter.subject) ?? g.level),
-        n
-      });
-    }
-  }
-  // A chapter can appear in two groups only in theory; merge to be safe.
-  const merged = new Map();
-  for (const e of plan) {
-    if (merged.has(e.key)) merged.get(e.key).n += e.n;
-    else merged.set(e.key, e);
-  }
-  return [...merged.values()];
 }

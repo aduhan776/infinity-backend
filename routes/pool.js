@@ -4,11 +4,12 @@ import { supabase } from '../lib/supabase.js';
 import { requireAuth } from '../middleware/auth.js';
 import { createPerMinuteRateLimit } from '../middleware/rateLimit.js';
 import { cleanAiText } from '../services/examPatterns.js';
-import { fulfilPlan } from '../services/pool/generator.js';
-import { aiPickChapters, buildExactOptions, chapterOption } from '../services/pool/matchTopic.js';
+import { generateAndSave } from '../services/pool/generator.js';
+import { aiPickChapters, chapterOption, exactOptions, similarTagOptions } from '../services/pool/matchTopic.js';
 import { SUBJECT_SYNONYM_LIST, gaSubjects, getPoolMeta, normAlias, shuffleInPlace, subjectsForSynonym } from '../services/pool/meta.js';
 import { BRAINFEED_QUESTIONS_PER_SESSION, NEUX_PER_BRAINFEED_SESSION, NEUX_PER_OBJECTIVE_QUESTION, NEUX_PER_SUBJECTIVE_QUESTION, claimReservation, markReservationFailed, refundReservation, reserveNeux, settleReservation } from '../services/neux.js';
-import { buildMockGroups, buildPracticeGroups, groupsToPlan, levelsForExamPattern, loadSeenMap } from '../services/pool/planner.js';
+import { buildMockScope, buildPracticeScope, levelsForExamPattern } from '../services/pool/planner.js';
+import { serveQuestions } from '../services/pool/serving.js';
 import { UUID_RE } from '../services/textUtils.js';
 
 const router = Router();
@@ -350,8 +351,11 @@ router.post('/api/pool/grade-test', requireAuth, async (req, res) => {
 //   mock:     { source: 'mock', examPatternId, sectionKey }
 //             (for a choice group, sectionKey is the section the student chose)
 //   practice: { source: 'practice', subtopicIds?: int[], subjects?: string[], level?: 1|2,
-//               examPatternId?: uuid }
+//               examPatternId?: uuid,
+//               focusTag?: string,               one chapter only: this part first ("cube")
+//               crossTopic?: { subject, tag } }  a topic across chapters ("battles")
 //             or { source: 'practice', offSyllabus: { subject, text }, examPatternId?: uuid }
+//             (focusTag and crossTopic come from a match-topic option)
 //             examPatternId = the exam the student is preparing for; each
 //             subject then uses that exam's syllabus level (else `level`, default 1).
 //   paper (required): which paid "paper" these questions belong to.
@@ -389,14 +393,13 @@ router.post('/api/pool/get-questions', requireAuth, rateLimitGetQuestions, async
     }
 
     const meta = await getPoolMeta();
-    let plan;
+    let scope = null;  // which chapters may be used
+    let direct = null; // or a topic outside our syllabus list
 
     if (source === 'mock') {
-      const built = await buildMockGroups({ examPatternId: body.examPatternId, sectionKey: String(body.sectionKey || ''), count, meta });
+      const built = await buildMockScope({ examPatternId: body.examPatternId, sectionKey: String(body.sectionKey || ''), meta });
       if (built.error) return res.status(built.notAvailable ? 422 : 400).json({ success: false, notAvailable: !!built.notAvailable, error: built.error });
-      const chapterIds = built.groups.flatMap(g => g.chapters.map(c => c.id));
-      const seenMap = await loadSeenMap(studentId, chapterIds, excludeIds);
-      plan = groupsToPlan(built.groups, seenMap);
+      scope = built.scope;
     } else if (body.offSyllabus && typeof body.offSyllabus === 'object') {
       // A topic that matched no chapter: generated directly, never served
       // again from the pool (saved inactive only so it can be graded).
@@ -407,7 +410,7 @@ router.post('/api/pool/get-questions', requireAuth, rateLimitGetQuestions, async
       console.log(`ℹ️ Off-syllabus topic requested: [${subject}] "${text}"`);
       const examLevels = levelsForExamPattern(body.examPatternId, meta);
       const offLevel = examLevels?.get(subject) ?? (Number(body.level) === 2 ? 2 : 1);
-      plan = [{ key: 'x1', chapter: null, direct: { text }, subject, level: offLevel, n: count }];
+      direct = { key: 'x1', chapter: null, direct: { text }, subject, level: offLevel, need: count, poolable: false };
     } else {
       const level = Number(body.level) === 2 ? 2 : 1;
       const levelBySubject = levelsForExamPattern(body.examPatternId, meta);
@@ -415,14 +418,14 @@ router.post('/api/pool/get-questions', requireAuth, rateLimitGetQuestions, async
         .map(n => parseInt(n)).filter(Number.isInteger).slice(0, 600); // whole "GK" option = ~190 chapters
       const subjects = (Array.isArray(body.subjects) ? body.subjects : [])
         .map(String).filter(s => meta.subjects.has(s)).slice(0, 20);
-      const built = buildPracticeGroups({ subtopicIds, subjects, level, levelBySubject, count, meta });
+      const crossTopic = body.crossTopic && typeof body.crossTopic === 'object'
+        ? { subject: String(body.crossTopic.subject || ''), tag: String(body.crossTopic.tag || '') }
+        : null;
+      const focusTag = typeof body.focusTag === 'string' ? body.focusTag : null;
+      const built = buildPracticeScope({ subtopicIds, subjects, focusTag, crossTopic, level, levelBySubject, meta });
       if (built.error) return res.status(400).json({ success: false, error: built.error });
-      const chapterIds = built.groups.flatMap(g => g.chapters.map(c => c.id));
-      const seenMap = await loadSeenMap(studentId, chapterIds, excludeIds);
-      plan = groupsToPlan(built.groups, seenMap);
+      scope = built.scope;
     }
-
-    if (!plan.length) return res.status(400).json({ success: false, error: "Nothing to build for this request." });
 
     // 💎 Charge (once per paper) and take question slots — only after the
     // request is known to be valid, and before anything is generated.
@@ -456,7 +459,14 @@ router.post('/api/pool/get-questions', requireAuth, rateLimitGetQuestions, async
     }
     paid = { userId: studentId, feature: origin, reference: paperRef, label: paperLabel, claimObj, claimSub };
 
-    const { rows, generationFailed } = await fulfilPlan({ studentId, plan, qType, excludeIds, origin, meta });
+    let rows, generationFailed;
+    if (direct) {
+      const made = await generateAndSave({ entries: [direct], qType, meta, origin });
+      rows = made.rows.map(({ _key, ...r }) => ({ ...r, _source: 'generated' }));
+      generationFailed = made.failed;
+    } else {
+      ({ rows, generationFailed } = await serveQuestions({ studentId, scope, count, qType, excludeIds, origin, meta }));
+    }
 
     if (!rows.length) {
       const refund = await refundPaid(paid, 'nothing generated');
@@ -554,7 +564,8 @@ async function refundPaid(paid, why) {
 //   match 'exact'   -> sure hit(s). 1 option: use it directly. 2+: show chips.
 //   match 'suggest' -> "Kya aapka matlab ye tha?" chips (fuzzy or AI pick).
 //   match 'none'    -> no chapter fits; frontend may offer off-syllabus.
-//   option: { label, detail, subject, kind, subtopicIds: [] }
+//   option: { label, detail, subject, kind, subtopicIds: [], focusTag?, crossTopic? }
+//   (see services/pool/matchTopic.js)
 // The typed text never creates a chapter and never reaches the
 // generation prompt for matched chapters.
 // ----------------------------------------------------------------------
@@ -596,18 +607,24 @@ router.post('/api/pool/match-topic', requireAuth, rateLimitMatchTopic, async (re
     });
     if (error) throw error;
 
-    const exactRows = (rows || []).filter(r => r.match_kind !== 'fuzzy');
-    if (exactRows.length) {
-      return res.json({ success: true, match: 'exact', options: buildExactOptions(exactRows, meta) });
+    const exact = exactOptions({ text, rows: (rows || []).filter(r => r.match_kind !== 'fuzzy'), subjects, level, meta });
+    if (exact.length) {
+      return res.json({ success: true, match: 'exact', options: exact.slice(0, 8) });
     }
 
     const fuzzyRows = (rows || []).filter(r => r.match_kind === 'fuzzy');
-    const best = fuzzyRows.length ? Math.max(...fuzzyRows.map(r => r.score)) : 0;
+    const similarTags = similarTagOptions({ text, subjects, level, meta });
+    const best = Math.max(0, ...fuzzyRows.map(r => r.score), ...similarTags.map(t => t.score));
     const strongFuzzy = fuzzyRows.filter(r => r.score >= Math.max(0.3, best * 0.75));
+    const strongTags = similarTags.filter(t => t.score >= best * 0.75);
 
     const fuzzyOptions = () => {
-      const chapters = strongFuzzy.map(r => meta.taxById.get(r.subtopic_id)).filter(Boolean);
-      const options = chapters.map(chapterOption);
+      const found = strongFuzzy.filter(r => meta.taxById.has(r.subtopic_id));
+      const chapters = found.map(r => meta.taxById.get(r.subtopic_id));
+      const options = [
+        ...found.map(r => ({ score: r.score, option: chapterOption(meta.taxById.get(r.subtopic_id)) })),
+        ...strongTags
+      ].sort((a, b) => b.score - a.score).slice(0, 6).map(x => x.option);
       // Several hits inside one topic -> also offer the whole topic.
       const byTopic = new Map();
       for (const c of chapters) {

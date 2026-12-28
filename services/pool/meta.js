@@ -4,8 +4,8 @@ const POOL_META_TTL_MS = 5 * 60 * 1000;
 
 let poolMetaCache = { meta: null, loadedAt: 0, loading: null };
 
-// subjects + taxonomy + exam_syllabus are small tables that change only when
-// we edit them by hand, so they are cached in memory for 5 minutes.
+// subjects + taxonomy + exam_syllabus + cross_topics are small tables that
+// change only when we edit them by hand, so they are cached for 5 minutes.
 export async function getPoolMeta() {
   const isFresh = poolMetaCache.meta && (Date.now() - poolMetaCache.loadedAt < POOL_META_TTL_MS);
   if (isFresh) return poolMetaCache.meta;
@@ -13,14 +13,17 @@ export async function getPoolMeta() {
 
   poolMetaCache.loading = (async () => {
     try {
-      const [subjectsRes, taxonomyRes, syllabusRes] = await Promise.all([
+      const [subjectsRes, taxonomyRes, syllabusRes, crossRes] = await Promise.all([
         supabase.from('subjects').select('subject, subject_group, pool_enabled, question_language, sort_order'),
         supabase.from('taxonomy').select('id, subject_group, subject, topic, subtopic, levels, saturated_at, sort_order, focus_tags').range(0, 4999),
-        supabase.from('exam_syllabus').select('exam_pattern_id, section_key, subject, weight, level, exclude_subtopics').range(0, 9999)
+        supabase.from('exam_syllabus').select('exam_pattern_id, section_key, subject, weight, level, exclude_subtopics').range(0, 9999),
+        supabase.from('cross_topics').select('subject, tag, label, aliases, own_in, sort_order').order('sort_order').range(0, 999)
       ]);
       if (subjectsRes.error) throw subjectsRes.error;
       if (taxonomyRes.error) throw taxonomyRes.error;
       if (syllabusRes.error) throw syllabusRes.error;
+      // Without the topic list everything still works, only chapter by chapter.
+      if (crossRes.error) console.warn("⚠️ cross_topics could not be read, topics across chapters are off:", crossRes.error.message);
 
       const subjects = new Map((subjectsRes.data || []).map(s => [s.subject, s]));
       const taxonomy = taxonomyRes.data || [];
@@ -37,7 +40,7 @@ export async function getPoolMeta() {
         syllabusBySection.get(key).push(r);
       }
 
-      const meta = { subjects, taxonomy, taxById, taxBySubject, syllabusBySection };
+      const meta = { subjects, taxonomy, taxById, taxBySubject, syllabusBySection, ...readTags(subjects, taxonomy, taxBySubject, crossRes.data || []) };
       poolMetaCache = { meta, loadedAt: Date.now(), loading: null };
       return meta;
     } catch (err) {
@@ -52,6 +55,78 @@ export async function getPoolMeta() {
 
   return poolMetaCache.loading;
 }
+
+// ----------------------------------------------------------------------
+// What the tags of a chapter (taxonomy.focus_tags) mean. Three kinds:
+//   own tag         a part of the chapter ("cube" in 3D Mensuration). Every
+//                   question has exactly one as its FIRST tag; a chapter's
+//                   questions are shared out over these.
+//   cross topic     runs across chapters ("battles"), listed in cross_topics
+//   chapter's name  the question sits here but belongs to that other chapter
+//                   ("emergency provisions" on a question of chapter 72)
+// Returns:
+//   ownTags     Map(chapter id -> [own tags])
+//   borrowFrom  Map(chapter id -> [ids of chapters that hold questions of it])
+//   crossTopics [{ subject, tag, label, aliases, chapters: [taxonomy rows] }]
+// ----------------------------------------------------------------------
+function readTags(subjects, taxonomy, taxBySubject, crossRows) {
+  const crossOf = new Map(crossRows.map(r => [`${r.subject}|${r.tag}`, r]));
+  const chapterByName = new Map(taxonomy.map(c => [`${c.subject}|${nameTag(c)}`, c]));
+  const ownTags = new Map();
+  const borrowFrom = new Map();
+
+  for (const c of taxonomy) {
+    const own = [];
+    for (const tag of c.focus_tags || []) {
+      const cross = crossOf.get(`${c.subject}|${tag}`);
+      if (cross && !(cross.own_in || []).includes(c.id)) continue;
+      const named = chapterByName.get(`${c.subject}|${tag}`);
+      if (named && named.id !== c.id) {
+        if (!borrowFrom.has(named.id)) borrowFrom.set(named.id, []);
+        borrowFrom.get(named.id).push(c.id);
+        continue;
+      }
+      own.push(tag);
+    }
+    ownTags.set(c.id, own);
+  }
+  warnUnlistedTopics(taxonomy, ownTags);
+
+  const order = (r) => subjects.get(r.subject)?.sort_order ?? 99;
+  const crossTopics = [...crossRows]
+    .sort((a, b) => order(a) - order(b) || a.sort_order - b.sort_order)
+    .map(r => ({
+      subject: r.subject,
+      tag: r.tag,
+      label: r.label,
+      aliases: r.aliases || [],
+      chapters: (taxBySubject.get(r.subject) || []).filter(c => (c.focus_tags || []).includes(r.tag))
+    }))
+    .filter(t => t.chapters.length);
+
+  return { ownTags, borrowFrom, crossTopics };
+}
+
+// A new topic across chapters needs a row in cross_topics; until then each
+// chapter would treat it as one of its own parts. Said once per server start.
+const warnedTags = new Set();
+function warnUnlistedTopics(taxonomy, ownTags) {
+  const uses = new Map();
+  for (const c of taxonomy) {
+    for (const tag of ownTags.get(c.id)) {
+      const k = `${c.subject} > ${tag}`;
+      uses.set(k, (uses.get(k) || 0) + 1);
+    }
+  }
+  for (const [k, n] of uses) {
+    if (n < 3 || warnedTags.has(k)) continue;
+    warnedTags.add(k);
+    console.warn(`⚠️ Tag "${k}" is in ${n} chapters but not in cross_topics — add a row if it is a topic across chapters.`);
+  }
+}
+
+// The tag that names a whole chapter: its name in lower case.
+export const nameTag = (chapter) => String(chapter.subtopic || '').toLowerCase();
 
 // Drop the cached copy so the next request reloads it (used after an admin
 // edits a chapter's focus tags, so the change shows up at once).
