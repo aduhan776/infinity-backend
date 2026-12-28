@@ -15,6 +15,7 @@ import storageRoutes from './routes/storage.js';
 import examPatternRoutes from './routes/examPatterns.js';
 import poolRoutes from './routes/pool.js';
 import adminPoolRoutes from './routes/adminPool.js';
+import reportRoutes from './routes/reports.js';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -60,5 +61,6 @@ app.use(storageRoutes);
 app.use(examPatternRoutes);
 app.use(poolRoutes);
 app.use(adminPoolRoutes);
+app.use(reportRoutes);
 
 app.listen(PORT, () => console.log(`🔥 Production Secure Server running active on port: ${PORT}`));

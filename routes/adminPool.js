@@ -3,6 +3,7 @@ import { supabase } from '../lib/supabase.js';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
 import { createPerMinuteRateLimit } from '../middleware/rateLimit.js';
 import { getPoolMeta, invalidatePoolMeta } from '../services/pool/meta.js';
+import { paperQuestions } from '../services/questionReports.js';
 import { UUID_RE, applyLatexSafetyNet, isSimilarEnough, questionWordSet, wordSetSimilarity } from '../services/textUtils.js';
 
 // ======================================================================
@@ -24,6 +25,9 @@ import { UUID_RE, applyLatexSafetyNet, isSimilarEnough, questionWordSet, wordSet
 //                                 reserve, one import per chapter at a time)
 //   GET  /api/admin/pool/review   Gemini-made questions no admin has checked
 //   POST /api/admin/pool/review   approve / edit / remove one of them
+//   GET  /api/admin/question-reports         questions students reported,
+//                                 most reported first (+ /count for the tab)
+//   POST /api/admin/question-reports/resolve edit / remove / ignore / done
 //   POST /api/admin/pool/focus-tags  set a chapter's focus-tag list (set it
 //                                 BEFORE importing that chapter: tags are
 //                                 only added to questions at import)
@@ -421,6 +425,50 @@ router.get('/api/admin/pool/review', ...guard, async (req, res) => {
 });
 
 // ----------------------------------------------------------------------
+// Saves the admin's corrected version of a pool question (row: id,
+// subtopic_id, type). Returns what is wrong with it, or null when saved.
+async function saveEditedQuestion(row, question, adminId) {
+  if (row.type !== 'Objective') return 'Only objective questions can be edited here.';
+  const meta = await getPoolMeta();
+  const chapter = meta.taxById.get(row.subtopic_id) || { focus_tags: [] };
+  const { q, errors } = inspectQuestion(question, chapter);
+  if (errors.length) return describe(errors).map(e => e.message).join('; ');
+  const { error } = await supabase.from('question_pool').update({
+    question_text: q.question,
+    options: q.options,
+    correct_option_index: q.correctOptionIndex,
+    explanation: q.explanation || null,
+    tags: q.tags,
+    reviewed_at: new Date().toISOString(),
+    reviewed_by: adminId
+  }).eq('id', row.id);
+  if (error) throw error;
+  return null;
+}
+
+// Marks a question's open reports as handled. upTo = newest report the admin
+// has seen: one that came in after that stays on the list.
+async function closeReports(questionKey, status, adminId, upTo = null) {
+  let query = supabase
+    .from('question_reports')
+    .update({ status, resolved_at: new Date().toISOString(), resolved_by: adminId })
+    .eq('question_key', questionKey)
+    .eq('status', 'open');
+  if (upTo !== null) query = query.lte('id', upTo);
+  const { error } = await query;
+  if (error) throw error;
+}
+
+// The question is not served to anyone any more, but stays in the database:
+// students' history, Library saves and the grading of open papers need it.
+async function switchOffQuestion(id, adminId) {
+  const { error } = await supabase.from('question_pool')
+    .update({ is_active: false, reviewed_at: new Date().toISOString(), reviewed_by: adminId })
+    .eq('id', id);
+  if (error) throw error;
+  await closeReports(id, 'removed', adminId);
+}
+
 // action: 'approve' | 'edit' (with question) | 'remove'
 // remove: never attempted by anyone -> deleted; otherwise only switched off
 // (is_active = false) so students' history, Library saves and grading stay.
@@ -446,20 +494,8 @@ router.post('/api/admin/pool/review', ...guard, async (req, res) => {
     }
 
     if (action === 'edit') {
-      if (row.type !== 'Objective') return res.status(400).json({ success: false, error: 'Only objective questions can be edited here.' });
-      const meta = await getPoolMeta();
-      const chapter = meta.taxById.get(row.subtopic_id) || { focus_tags: [] };
-      const { q, errors } = inspectQuestion(question, chapter);
-      if (errors.length) return res.status(400).json({ success: false, error: describe(errors).map(e => e.message).join('; ') });
-      const { error } = await supabase.from('question_pool').update({
-        question_text: q.question,
-        options: q.options,
-        correct_option_index: q.correctOptionIndex,
-        explanation: q.explanation || null,
-        tags: q.tags,
-        ...reviewed
-      }).eq('id', id);
-      if (error) throw error;
+      const problem = await saveEditedQuestion(row, question, req.verifiedUserId);
+      if (problem) return res.status(400).json({ success: false, error: problem });
       return res.json({ success: true, result: 'edited' });
     }
 
@@ -475,14 +511,157 @@ router.post('/api/admin/pool/review', ...guard, async (req, res) => {
         if (error) throw error;
         return res.json({ success: true, result: 'deleted' });
       }
-      const { error } = await supabase.from('question_pool').update({ is_active: false, ...reviewed }).eq('id', id);
-      if (error) throw error;
+      await switchOffQuestion(id, req.verifiedUserId);
       return res.json({ success: true, result: 'disabled', attemptedBy: count });
     }
 
     res.status(400).json({ success: false, error: "action must be 'approve', 'edit' or 'remove'." });
   } catch (error) {
     console.error("❌ Admin review action error:", error);
+    res.status(500).json({ success: false, error: "Could not update this question." });
+  }
+});
+
+// ----------------------------------------------------------------------
+// 🚩 Questions students reported (question_reports, written by
+// routes/reports.js). One entry per question with all its open reports.
+// Nothing is switched off automatically: the admin decides here.
+const REPORTED_PAGE_SIZE = 20;
+const MAX_REPORTED_SHOWN = 200;
+
+async function reportedCount() {
+  const { data, error } = await supabase.rpc('admin_reported_count');
+  if (error) throw error;
+  return data || 0;
+}
+
+router.get('/api/admin/question-reports/count', ...guard, async (req, res) => {
+  try {
+    res.json({ success: true, total: await reportedCount() });
+  } catch (error) {
+    console.error("❌ Admin reported count error:", error);
+    res.status(500).json({ success: false, error: "Could not load the number of reported questions." });
+  }
+});
+
+// ?limit= how many questions to return (the page asks for 20 more each time).
+router.get('/api/admin/question-reports', ...guard, async (req, res) => {
+  try {
+    const limit = Math.min(MAX_REPORTED_SHOWN, Math.max(1, parseInt(req.query.limit, 10) || REPORTED_PAGE_SIZE));
+    const [total, listRes, meta] = await Promise.all([
+      reportedCount(),
+      supabase.rpc('admin_reported_questions', { p_limit: limit }),
+      getPoolMeta()
+    ]);
+    if (listRes.error) throw listRes.error;
+    const rows = listRes.data || [];
+
+    const poolIds = rows.map(r => r.question_id).filter(Boolean);
+    const testIds = [...new Set(rows.map(r => r.test_id).filter(Boolean))];
+    const [poolRes, testRes] = await Promise.all([
+      poolIds.length
+        ? supabase.from('question_pool').select('id, subtopic_id, level, subject, topic, type, question_text, options, correct_option_index, explanation, tags, is_active, attempt_users, correct_count').in('id', poolIds)
+        : { data: [] },
+      testIds.length
+        ? supabase.from('mock_tests').select('id, title, category_name, questions_list, sections').in('id', testIds)
+        : { data: [] }
+    ]);
+    if (poolRes.error) throw poolRes.error;
+    if (testRes.error) throw testRes.error;
+    const poolById = new Map((poolRes.data || []).map(q => [q.id, q]));
+    const testById = new Map((testRes.data || []).map(t => [t.id, t]));
+
+    const questions = rows.map(r => {
+      const item = {
+        key: r.question_key,
+        reports: r.reports,
+        reasons: r.reasons || {},
+        notes: r.notes || [],
+        lastReportId: r.last_report_id,
+        lastReportedAt: r.last_reported_at,
+        closedBefore: r.closed_before
+      };
+      if (r.question_id) {
+        const q = poolById.get(r.question_id);
+        if (!q) return null; // deleted a moment ago
+        const c = meta.taxById.get(q.subtopic_id);
+        return {
+          ...item,
+          kind: 'pool',
+          type: q.type,
+          subject: c?.subject || q.subject, chapter: c?.subtopic || q.topic || 'Off-syllabus', level: q.level,
+          focusTags: c?.focus_tags || [],
+          active: q.is_active,
+          attemptedBy: q.attempt_users,
+          correctBy: q.correct_count,
+          question: q.question_text, options: q.options || [], correctOptionIndex: q.correct_option_index,
+          explanation: q.explanation, tags: q.tags || []
+        };
+      }
+      const test = testById.get(r.test_id);
+      if (!test) return null; // deleted a moment ago
+      // A paper that got shorter meanwhile: keep the entry, so it can be closed.
+      const q = paperQuestions(test)[r.test_question_no - 1] || { question: 'This question is not in the paper any more.' };
+      const correct = Number.parseInt(q.correct ?? q.correctOptionIndex, 10);
+      return {
+        ...item,
+        kind: 'test',
+        type: q.type || 'Objective',
+        testTitle: test.title, category: test.category_name, questionNo: r.test_question_no, sectionName: q.sectionName || null,
+        question: q.question, options: q.options || [], correctOptionIndex: Number.isInteger(correct) ? correct : null,
+        explanation: q.explanation || null, tags: []
+      };
+    }).filter(Boolean);
+
+    res.json({ success: true, total, questions });
+  } catch (error) {
+    console.error("❌ Admin reported list error:", error);
+    res.status(500).json({ success: false, error: "Could not load the reported questions." });
+  }
+});
+
+// body: { key, action, lastReportId, question? }
+//   pool question:        'edit' (with question) | 'remove' | 'ignore'
+//   Test Series question: 'done' | 'ignore' (the paper itself is not changed here)
+router.post('/api/admin/question-reports/resolve', ...guard, async (req, res) => {
+  try {
+    const { key, action, lastReportId, question } = req.body || {};
+    const upTo = Number(lastReportId);
+    if (typeof key !== 'string' || !key || !Number.isSafeInteger(upTo) || upTo < 1) {
+      return res.status(400).json({ success: false, error: 'key and lastReportId are required.' });
+    }
+
+    const { data: open, error: openErr } = await supabase
+      .from('question_reports')
+      .select('question_id, test_id')
+      .eq('question_key', key)
+      .eq('status', 'open')
+      .limit(1)
+      .maybeSingle();
+    if (openErr) throw openErr;
+    if (!open) return res.status(404).json({ success: false, error: 'These reports have already been handled. Reload the list.' });
+
+    if (action === 'edit' && open.question_id) {
+      const { data: row, error: rowErr } = await supabase.from('question_pool').select('id, subtopic_id, type').eq('id', open.question_id).maybeSingle();
+      if (rowErr) throw rowErr;
+      if (!row) return res.status(404).json({ success: false, error: 'Question not found.' });
+      const problem = await saveEditedQuestion(row, question, req.verifiedUserId);
+      if (problem) return res.status(400).json({ success: false, error: problem });
+      await closeReports(key, 'fixed', req.verifiedUserId, upTo);
+    } else if (action === 'remove' && open.question_id) {
+      await switchOffQuestion(open.question_id, req.verifiedUserId);
+    } else if (action === 'done' && open.test_id) {
+      await closeReports(key, 'fixed', req.verifiedUserId, upTo);
+    } else if (action === 'ignore') {
+      await closeReports(key, 'ignored', req.verifiedUserId, upTo);
+    } else {
+      return res.status(400).json({ success: false, error: 'This action is not possible for this question.' });
+    }
+
+    console.log(`🚩 Reports handled: ${key} -> ${action}`);
+    res.json({ success: true, result: action, total: await reportedCount() });
+  } catch (error) {
+    console.error("❌ Admin report action error:", error);
     res.status(500).json({ success: false, error: "Could not update this question." });
   }
 });
