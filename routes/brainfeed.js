@@ -213,7 +213,7 @@ router.get('/api/brainfeed/sessions/:id', requireAuth, async (req, res) => {
     session.question_ids.forEach((qid, i) => {
       const q = byId.get(String(qid));
       if (!q) return; // deleted from the pool in the meantime
-      questions.push({ id: q.id, question: q.question_text, options: q.options, correctOptionIndex: q.correct_option_index, explanation: q.explanation, saved: q.saved });
+      questions.push({ id: q.id, question: q.question_text, image: q.question_image, options: q.options, correctOptionIndex: q.correct_option_index, explanation: q.explanation, saved: q.saved });
       answers.push(session.answers[i] ?? null);
     });
     if (!questions.length) return res.status(404).json({ success: false, error: "The questions of this session are not available any more." });

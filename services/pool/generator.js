@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { GEMINI_POOL_MODEL, GEMINI_POOL_MODEL_HARD, GEMINI_POOL_THINKING, GEMINI_POOL_THINKING_HARD, POOL_MCQ_RESPONSE_SCHEMA, POOL_SUBJECTIVE_RESPONSE_SCHEMA, callGeminiJson, poolGenerationTier, runWithConcurrency } from '../../lib/gemini.js';
 import { supabase } from '../../lib/supabase.js';
-import { applyLatexSafetyNet, isLikelyDuplicate } from '../textUtils.js';
+import { applyLatexSafetyNet, figureKey, isLikelyDuplicate } from '../textUtils.js';
 
 // ======================================================================
 // 🤖 QUESTION ENGINE — writing new questions with Gemini
@@ -120,18 +120,21 @@ function isValidGeneratedQuestion(q, qType) {
 // mostly asked for a chapter the student has finished, so all of its
 // questions matter for the duplicate check, not just the latest ones.
 // (1,000 is the most rows the API returns.)
+// Questions with a picture are left out: Gemini writes text only, and their
+// words alone ("Which is the mirror image?") say nothing about them.
 async function loadExclusionsByChapter(chapterIds, qType) {
   const map = new Map();
   if (!chapterIds.length) return map;
   const { data, error } = await supabase
     .from('question_pool')
-    .select('subtopic_id, question_text, options, tags')
+    .select('subtopic_id, question_text, options, tags, question_image')
     .in('subtopic_id', chapterIds)
     .eq('type', qType)
     .order('created_at', { ascending: false })
     .limit(Math.min(1000, chapterIds.length * 150));
   if (error) throw error;
   for (const r of data || []) {
+    if (figureKey(r.question_image, r.options)) continue;
     if (!map.has(r.subtopic_id)) map.set(r.subtopic_id, []);
     map.get(r.subtopic_id).push(r);
   }

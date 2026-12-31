@@ -4,7 +4,8 @@ import { requireAdmin, requireAuth } from '../middleware/auth.js';
 import { createPerMinuteRateLimit } from '../middleware/rateLimit.js';
 import { getPoolMeta, invalidatePoolMeta } from '../services/pool/meta.js';
 import { paperQuestions } from '../services/papers.js';
-import { UUID_RE, applyLatexSafetyNet, isSimilarEnough, questionWordSet, wordSetSimilarity } from '../services/textUtils.js';
+import { resolveFigures, uploadFigures } from '../services/questionImages.js';
+import { UUID_RE, applyLatexSafetyNet, figureKey, isFigure, isSimilarEnough, questionWordSet, wordSetSimilarity } from '../services/textUtils.js';
 
 // ======================================================================
 // 🗂️ ADMIN — POOL IMPORT + GEMINI REVIEW (Step 6, Pool Import tool)
@@ -33,15 +34,17 @@ import { UUID_RE, applyLatexSafetyNet, isSimilarEnough, questionWordSet, wordSet
 //                                 only added to questions at import)
 //
 // Question shape sent by the frontend:
-//   { question, options: [4 strings], correctOptionIndex (0-3),
+//   { question, image?, options: [4 strings], correctOptionIndex (0-3),
 //     explanation?, tags?: [strings from the chapter's focus_tags],
 //     ref?: the page's own id for this question,
 //     decisions?: { "<match key>": "both" | "new" } }
 //
+// image, and any option, can be a picture (services/questionImages.js).
+//
 // Duplicates (22 Dec 2026) — compared only inside the question's own chapter:
 //   status 'skip'    exactly the same question (text, options, answer) is
 //                    already there -> never saved, the page can show it
-//   status 'decide'  85%+ of the words match -> not saved until the admin has
+//   status 'decide'  same pictures (or none) and 85%+ of the words match -> not saved until the admin has
 //                    decided every match: "both" = keep both, "new" = the new
 //                    one replaces the old one (keeping only the old one = the
 //                    page simply does not send the new question)
@@ -71,8 +74,11 @@ const REASONS = {
   too_long: 'Text too long',
   duplicate_exact: 'Exactly the same question is already there',
   duplicate_similar: 'Very similar to another question — needs your decision',
+  image_broken: 'A picture is broken or not a kind we can use (SVG, PNG, JPG, WebP)',
+  image_too_big: 'A picture is too big (SVG 200 KB, others 1 MB)',
+  image_unsafe: 'A drawing contains something that is not allowed (script, link, outside file)',
   no_explanation: 'No explanation',
-  same_options: 'Two options have the same text',
+  same_options: 'Two options are the same',
   unknown_tags: 'Some tags are not in this chapter\'s list and will be dropped'
 };
 
@@ -84,11 +90,14 @@ function cleanText(value) {
 // errors   -> question is NOT saved
 // warnings -> saved, but the admin should look
 // extraTags: tags the page will save for this chapter just before importing.
-function inspectQuestion(raw, chapter, extraTags = []) {
+// Returns q (as it would be stored: pictures are paths), shown (as it came,
+// for the page: the pictures are not in the bucket yet) and files to upload.
+function inspectQuestion(raw, chapter, extraTags = [], stored = {}) {
   const rawIndex = raw?.correctOptionIndex ?? raw?.correct ?? null;
   const parsedIndex = rawIndex === null || rawIndex === '' ? NaN : Number(rawIndex);
   let q = {
     question: cleanText(raw?.question),
+    image: cleanText(raw?.image),
     options: Array.isArray(raw?.options) ? raw.options.map(cleanText) : [],
     correctOptionIndex: Number.isInteger(parsedIndex) ? parsedIndex : null,
     explanation: cleanText(raw?.explanation),
@@ -97,14 +106,17 @@ function inspectQuestion(raw, chapter, extraTags = []) {
       : []
   };
   q = applyLatexSafetyNet(q);
+  const shown = q;
+  const figures = resolveFigures(q, chapter.id, stored);
+  q = { ...q, image: figures.image, options: figures.options };
 
-  const errors = [];
+  const errors = [...figures.errors];
   const warnings = [];
   if (q.question.length < 5) errors.push('question_missing');
   if (q.options.length !== 4 || q.options.some(o => !o)) errors.push('options_not_4');
   if (q.correctOptionIndex === null || q.correctOptionIndex < 0 || q.correctOptionIndex > 3) errors.push('answer_missing');
   if (q.question.length > MAX_QUESTION_CHARS
-      || q.options.some(o => o.length > MAX_OPTION_CHARS)
+      || q.options.some(o => !isFigure(o) && o.length > MAX_OPTION_CHARS)
       || q.explanation.length > MAX_EXPLANATION_CHARS) errors.push('too_long');
 
   if (!q.explanation) warnings.push('no_explanation');
@@ -114,7 +126,7 @@ function inspectQuestion(raw, chapter, extraTags = []) {
   if (goodTags.length < q.tags.length) warnings.push('unknown_tags');
   q.tags = goodTags;
 
-  return { q, errors, warnings };
+  return { q, shown: { ...shown, tags: goodTags }, files: figures.files, errors, warnings };
 }
 
 // Checks chapter + level and returns the taxonomy row, or an error message.
@@ -137,7 +149,7 @@ async function resolveChapter(subtopicId, level) {
 async function loadChapterQuestions(subtopicId) {
   const { data, error } = await supabase
     .from('question_pool')
-    .select('id, level, tier, is_active, attempt_users, question_text, options, correct_option_index, explanation, tags')
+    .select('id, level, tier, is_active, attempt_users, question_text, question_image, options, correct_option_index, explanation, tags')
     .eq('subtopic_id', subtopicId)
     .eq('type', 'Objective')
     .limit(10000);
@@ -158,13 +170,13 @@ async function mainCount(subtopicId, level) {
   return count || 0;
 }
 
-// Identical text, same set of options and same correct option (spacing and
+// Identical text, same pictures, same set of options and same correct option (spacing and
 // option order do not matter). A different answer is NOT identical: the admin
 // has to see that pair.
 const squash = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
-function exactKey(question, options, correctIndex) {
+function exactKey({ question, image, options, correctOptionIndex }) {
   const opts = (Array.isArray(options) ? options : []).map(squash);
-  return JSON.stringify([squash(question), [...opts].sort(), opts[correctIndex] ?? null]);
+  return JSON.stringify([squash(question), image || null, [...opts].sort(), opts[correctOptionIndex] ?? null]);
 }
 
 // Runs every check on a batch. Returns one result per input question, in order.
@@ -178,34 +190,37 @@ async function analyseBatch(chapter, questions, extraTags = []) {
     active: row.is_active,
     attemptedBy: row.attempt_users,
     question: {
-      question: row.question_text, options: row.options || [], correctOptionIndex: row.correct_option_index,
+      question: row.question_text, image: row.question_image, options: row.options || [], correctOptionIndex: row.correct_option_index,
       explanation: row.explanation || '', tags: row.tags || []
     }
   }));
   const candidates = existing.map(entry => ({
     entry,
     words: questionWordSet(entry.question.question, entry.question.options),
-    exact: exactKey(entry.question.question, entry.question.options, entry.question.correctOptionIndex)
+    figures: figureKey(entry.question.image, entry.question.options),
+    exact: exactKey(entry.question)
   }));
 
   return questions.map((raw, index) => {
-    const { q, errors, warnings } = inspectQuestion(raw, chapter, extraTags);
+    const { q, shown, files, errors, warnings } = inspectQuestion(raw, chapter, extraTags);
     const ref = String(raw?.ref ?? `i${index}`).slice(0, 80);
-    const base = { index, ref, warnings, question: q, matches: [], replaceIds: [] };
+    const base = { index, ref, warnings, question: q, shown, files, matches: [], replaceIds: [] };
     if (errors.length) return { ...base, status: 'error', errors };
 
     const words = questionWordSet(q.question, q.options);
-    const exact = exactKey(q.question, q.options, q.correctOptionIndex);
+    const figures = figureKey(q.image, q.options);
+    const exact = exactKey(q);
     const same = candidates.find(c => c.exact === exact);
     if (same) return { ...base, status: 'skip', errors: ['duplicate_exact'], matches: [{ ...same.entry, percent: 100 }] };
 
     const similar = candidates
+      .filter(c => c.figures === figures)
       .map(c => ({ entry: c.entry, ratio: wordSetSimilarity(words, c.words) }))
       .filter(c => isSimilarEnough(c.ratio))
       .sort((x, y) => y.ratio - x.ratio);
 
     // Later questions of this batch are compared with this one too.
-    candidates.push({ entry: { key: `file:${ref}`, source: 'file', ref, index, question: q }, words, exact });
+    candidates.push({ entry: { key: `file:${ref}`, source: 'file', ref, index, question: shown }, words, figures, exact });
 
     // Only matches found here count, so a decision can never touch any other question.
     const decisions = raw?.decisions && typeof raw.decisions === 'object' ? raw.decisions : {};
@@ -290,7 +305,7 @@ router.post('/api/admin/pool/check', ...guard, async (req, res) => {
         matches: r.matches,
         errors: describe(r.errors),
         warnings: describe(r.warnings),
-        question: r.question
+        question: r.shown
       };
     });
 
@@ -329,6 +344,8 @@ router.post('/api/admin/pool/import', ...guard, async (req, res) => {
     let saved = [];
     let replaced = { deleted: 0, disabled: 0 };
     if (clean.length) {
+      const pictures = await uploadFigures(clean.flatMap(r => r.files));
+      if (pictures) console.log(`🖼️ Question images: ${pictures} uploaded for chapter ${chapter.id}`);
       const { data, error } = await supabase.rpc('admin_import_with_replace', {
         p_admin: req.verifiedUserId,
         p_subtopic: chapter.id,
@@ -336,6 +353,7 @@ router.post('/api/admin/pool/import', ...guard, async (req, res) => {
         p_type: 'Objective',
         p_rows: clean.map(r => ({
           question: r.question.question,
+          image: r.question.image,
           options: r.question.options,
           correct: r.question.correctOptionIndex,
           explanation: r.question.explanation,
@@ -381,7 +399,7 @@ router.get('/api/admin/pool/review', ...guard, async (req, res) => {
     const page = Math.max(0, parseInt(req.query.page, 10) || 0);
     let query = supabase
       .from('question_pool')
-      .select('id, subtopic_id, level, question_text, options, correct_option_index, explanation, tags, served_count, attempt_users, correct_count, created_at', { count: 'exact' })
+      .select('id, subtopic_id, level, question_text, question_image, options, correct_option_index, explanation, tags, served_count, attempt_users, correct_count, created_at', { count: 'exact' })
       .eq('source', 'gemini')
       .eq('is_active', true)
       .is('reviewed_at', null)
@@ -408,6 +426,7 @@ router.get('/api/admin/pool/review', ...guard, async (req, res) => {
         subject: c?.subject, topic: c?.topic, subtopic: c?.subtopic,
         focusTags: c?.focus_tags || [],
         question: r.question_text,
+        image: r.question_image,
         options: r.options,
         correctOptionIndex: r.correct_option_index,
         explanation: r.explanation,
@@ -430,11 +449,13 @@ router.get('/api/admin/pool/review', ...guard, async (req, res) => {
 async function saveEditedQuestion(row, question, adminId) {
   if (row.type !== 'Objective') return 'Only objective questions can be edited here.';
   const meta = await getPoolMeta();
-  const chapter = meta.taxById.get(row.subtopic_id) || { focus_tags: [] };
-  const { q, errors } = inspectQuestion(question, chapter);
+  const chapter = meta.taxById.get(row.subtopic_id) || { id: 0, focus_tags: [] };
+  const { q, files, errors } = inspectQuestion(question, chapter, [], { image: row.question_image, options: row.options });
   if (errors.length) return describe(errors).map(e => e.message).join('; ');
+  await uploadFigures(files);
   const { error } = await supabase.from('question_pool').update({
     question_text: q.question,
+    question_image: q.image,
     options: q.options,
     correct_option_index: q.correctOptionIndex,
     explanation: q.explanation || null,
@@ -479,7 +500,7 @@ router.post('/api/admin/pool/review', ...guard, async (req, res) => {
 
     const { data: row, error: rowErr } = await supabase
       .from('question_pool')
-      .select('id, subtopic_id, type')
+      .select('id, subtopic_id, type, question_image, options')
       .eq('id', id)
       .maybeSingle();
     if (rowErr) throw rowErr;
@@ -560,7 +581,7 @@ router.get('/api/admin/question-reports', ...guard, async (req, res) => {
     const testIds = [...new Set(rows.map(r => r.test_id).filter(Boolean))];
     const [poolRes, testRes] = await Promise.all([
       poolIds.length
-        ? supabase.from('question_pool').select('id, subtopic_id, level, subject, topic, type, question_text, options, correct_option_index, explanation, tags, is_active, attempt_users, correct_count').in('id', poolIds)
+        ? supabase.from('question_pool').select('id, subtopic_id, level, subject, topic, type, question_text, question_image, options, correct_option_index, explanation, tags, is_active, attempt_users, correct_count').in('id', poolIds)
         : { data: [] },
       testIds.length
         ? supabase.from('mock_tests').select('id, title, category_name, questions_list, sections').in('id', testIds)
@@ -594,7 +615,7 @@ router.get('/api/admin/question-reports', ...guard, async (req, res) => {
           active: q.is_active,
           attemptedBy: q.attempt_users,
           correctBy: q.correct_count,
-          question: q.question_text, options: q.options || [], correctOptionIndex: q.correct_option_index,
+          question: q.question_text, image: q.question_image, options: q.options || [], correctOptionIndex: q.correct_option_index,
           explanation: q.explanation, tags: q.tags || []
         };
       }
@@ -608,7 +629,7 @@ router.get('/api/admin/question-reports', ...guard, async (req, res) => {
         kind: 'test',
         type: q.type || 'Objective',
         testTitle: test.title, category: test.category_name, questionNo: r.test_question_no, sectionName: q.sectionName || null,
-        question: q.question, options: q.options || [], correctOptionIndex: Number.isInteger(correct) ? correct : null,
+        question: q.question, image: q.image || null, options: q.options || [], correctOptionIndex: Number.isInteger(correct) ? correct : null,
         explanation: q.explanation || null, tags: []
       };
     }).filter(Boolean);
@@ -642,7 +663,7 @@ router.post('/api/admin/question-reports/resolve', ...guard, async (req, res) =>
     if (!open) return res.status(404).json({ success: false, error: 'These reports have already been handled. Reload the list.' });
 
     if (action === 'edit' && open.question_id) {
-      const { data: row, error: rowErr } = await supabase.from('question_pool').select('id, subtopic_id, type').eq('id', open.question_id).maybeSingle();
+      const { data: row, error: rowErr } = await supabase.from('question_pool').select('id, subtopic_id, type, question_image, options').eq('id', open.question_id).maybeSingle();
       if (rowErr) throw rowErr;
       if (!row) return res.status(404).json({ success: false, error: 'Question not found.' });
       const problem = await saveEditedQuestion(row, question, req.verifiedUserId);

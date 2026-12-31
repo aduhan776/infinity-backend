@@ -125,7 +125,7 @@ async function loadQuestions(ids) {
   const byId = new Map();
   for (let i = 0; i < ids.length; i += IDS_PER_REQUEST) {
     const { data, error } = await supabase.from('question_pool')
-      .select('id, question_text, options, type, subject, topic, subtopic_id')
+      .select('id, question_text, question_image, options, type, subject, topic, subtopic_id')
       .in('id', ids.slice(i, i + IDS_PER_REQUEST));
     if (error) throw error;
     for (const row of data) byId.set(row.id, row);
@@ -186,6 +186,7 @@ function paperQuestion(row, step, meta) {
     id: row.id,
     type: step.type,
     question: row.question_text,
+    ...(row.question_image ? { image: row.question_image } : {}),
     marks: `+${step.marks.toFixed(1)}`,
     subject: chapter ? chapter.subject : row.subject || null,
     topic: chapter ? chapter.subtopic : row.topic || null

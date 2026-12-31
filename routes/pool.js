@@ -111,7 +111,7 @@ router.get('/api/pool/saved-questions', requireAuth, async (req, res) => {
 
     const { data, error } = await supabase
       .from('attempts_ledger')
-      .select('question_id, is_correct, attempted_at, question_pool(question_text, options, correct_option_index, explanation, target_exam, subject, topic, type)')
+      .select('question_id, is_correct, attempted_at, question_pool(question_text, question_image, options, correct_option_index, explanation, target_exam, subject, topic, type)')
       .eq('student_id', studentId)
       .eq('saved', true)
       .order('attempted_at', { ascending: false });
@@ -123,6 +123,7 @@ router.get('/api/pool/saved-questions', requireAuth, async (req, res) => {
       .map(row => ({
         id: row.question_id,
         question: row.question_pool.question_text,
+        image: row.question_pool.question_image,
         options: row.question_pool.options,
         correctOptionIndex: row.question_pool.correct_option_index,
         explanation: row.question_pool.explanation,

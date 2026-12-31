@@ -166,6 +166,17 @@ export function sanitizeJsonEscapes(rawText) {
   return out;
 }
 
+// An option that is a picture instead of text: "img:<path>" as stored, or the
+// picture itself as the Pool Import page sends it (services/questionImages.js).
+export const isFigure = (value) => typeof value === 'string' && /^(img:|<svg\b|data:image\/)/.test(value);
+
+// Which pictures a question has, as one text; '' = none. Same words with
+// another picture is another question ("Find the mirror image of the figure").
+export function figureKey(image, options) {
+  const figures = (Array.isArray(options) ? options : []).filter(isFigure).sort();
+  return image || figures.length ? JSON.stringify([image || null, ...figures]) : '';
+}
+
 export function applyLatexSafetyNet(question) {
   if (!question) return question;
   const patched = { ...question };
@@ -173,7 +184,7 @@ export function applyLatexSafetyNet(question) {
     patched.question = autoWrapStrayLatex(patched.question);
   }
   if (Array.isArray(patched.options)) {
-    patched.options = patched.options.map(opt => typeof opt === 'string' ? autoWrapStrayLatex(opt) : opt);
+    patched.options = patched.options.map(opt => typeof opt === 'string' && !isFigure(opt) ? autoWrapStrayLatex(opt) : opt);
   }
   if (typeof patched.explanation === 'string') {
     patched.explanation = autoWrapStrayLatex(patched.explanation);
@@ -198,7 +209,7 @@ export function isLikelyDuplicate(newQuestion, existingEntries) {
 // needs to know WHICH question matched and how closely (the admin then
 // decides by hand). Word sets are built once per question and reused.
 export function questionWordSet(question, options) {
-  return new Set(normalizeToWords(`${question || ""} ${(Array.isArray(options) ? options : []).join(" ")}`));
+  return new Set(normalizeToWords(`${question || ""} ${(Array.isArray(options) ? options : []).filter(o => !isFigure(o)).join(" ")}`));
 }
 
 export function wordSetSimilarity(setA, setB) {
