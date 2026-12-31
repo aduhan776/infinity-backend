@@ -110,6 +110,13 @@ router.post('/api/ailabs/save-generated-test', requireAuth, async (req, res) => 
       return res.status(400).json({ success: false, error: "testId and testStructure are required." });
     }
 
+    // The id comes from the browser ("AI-TOPIC-<time>"): never write over a
+    // paper that belongs to somebody else.
+    const { data: taken, error: takenErr } = await supabase
+      .from('ai_generated_tests').select('user_id').eq('id', testId).maybeSingle();
+    if (takenErr) throw takenErr;
+    if (taken && taken.user_id !== studentId) throw new Error("This test could not be saved. Please create it again.");
+
     const { error } = await supabase
       .from('ai_generated_tests')
       .upsert({

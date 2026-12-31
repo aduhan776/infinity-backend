@@ -1,8 +1,57 @@
 import { Router } from 'express';
 import { supabase } from '../lib/supabase.js';
 import { requireAuth } from '../middleware/auth.js';
+import { createPerMinuteRateLimit } from '../middleware/rateLimit.js';
+import { findAttempt, isAttemptIdFor, readAttempt, submitAttempt } from '../services/attempts.js';
 
 const router = Router();
+
+// ======================================================================
+// 📝 SUBMIT A TEST (31 Dec 2026)
+// POST /api/tests/submit { attemptId, testId, answers, uploads, timeTracker, rawSeconds }
+// The only way an attempt gets into test_sessions. The browser sends what the
+// student did; the server loads the paper, marks it, saves the attempt and
+// only then answers with the score, the right answers and the explanations.
+//   answers      { "0": 2, "4": "text" }  by place in the paper (0 = first question):
+//                option number, or the text of a written answer
+//   uploads      { "4": [{ name, type, path }] }  photos of written answers
+//   attemptId    "<test id>_<time in ms>", made once when the test starts.
+//                Sending the same attempt again returns the saved result, so a
+//                second press or a lost connection never makes a second attempt.
+// Written answers must have been checked before: routes/subjective.js.
+// ======================================================================
+router.post('/api/tests/submit', requireAuth, createPerMinuteRateLimit('submit-test', 20), async (req, res) => {
+  try {
+    const result = await submitAttempt(req.verifiedUserId, req.body || {});
+    if (!result.ok) {
+      const { status, ok, ...rest } = result; // eslint-disable-line no-unused-vars
+      return res.status(status).json({ success: false, ...rest });
+    }
+    const { view, alreadySaved } = result;
+    if (!alreadySaved) console.log(`📝 Attempt saved: ${view.attempt.id} score=${view.attempt.score}`);
+    res.json({ success: true, alreadySaved, ...view });
+  } catch (error) {
+    console.error("❌ Submit Test Error:", error);
+    res.status(500).json({ success: false, error: "Your test could not be saved right now. Please try again." });
+  }
+});
+
+// ======================================================================
+// 📖 ONE SAVED ATTEMPT WITH THE RIGHT ANSWERS
+// GET /api/tests/attempts/:attemptId — only the student's own, submitted
+// attempt. The one place that shows the answer key of a paper after the test.
+// ======================================================================
+router.get('/api/tests/attempts/:attemptId', requireAuth, async (req, res) => {
+  try {
+    const view = await readAttempt(req.verifiedUserId, req.params.attemptId);
+    if (!view) return res.status(404).json({ success: false, error: "This test attempt was not found in your account." });
+    if (view.paperGone) return res.status(404).json({ success: false, error: "This test was removed, so its questions cannot be shown any more." });
+    res.json({ success: true, ...view });
+  } catch (error) {
+    console.error("❌ Read Attempt Error:", error);
+    res.status(500).json({ success: false, error: "This attempt could not be loaded right now. Please try again." });
+  }
+});
 
 // ======================================================================
 // 🎯 ROUTE (NEW): SAVE / UPDATE A PAUSED TEST DRAFT
@@ -15,27 +64,34 @@ const router = Router();
 // draft flow in the frontend) — named /api/tests/... rather than
 // /api/ailabs/... for that reason, even though it lives near the AI Labs
 // routes below.
-// Upserts on `id` (the test's own id, same row a submit would later use)
-// so repeated calls update the same draft row rather than creating new
-// ones. Ownership is enforced via user_id on every write.
+// One row per student and test. The row id is made here: with the test id as
+// row id (until 31 Dec 2026) two students who paused the same Test Series
+// paper overwrote each other's draft.
 // ======================================================================
+const draftIdOf = (studentId, testId) => `draft:${studentId}:${testId}`;
+
 router.post('/api/tests/save-draft', requireAuth, async (req, res) => {
   try {
     const studentId = req.verifiedUserId; // ✅ server-verified
     const {
-      id, testId, title, timeLeft, rawSeconds, answers, timeTracker,
+      testId, attemptId, title, timeLeft, rawSeconds, answers, timeTracker,
       lastIndex, currentSectionIdx, markedForReview, sectionTimeLeft,
       questionsList, sections, mode, time, questions, hasSectionalTiming
     } = req.body;
 
-    if (!id || !testId) {
-      return res.status(400).json({ success: false, error: "id and testId are required." });
+    if (!testId || typeof testId !== 'string') {
+      return res.status(400).json({ success: false, error: "testId is required." });
+    }
+    // A save that was still on its way when the test was submitted must not
+    // bring the finished test back as a paused one.
+    if (isAttemptIdFor(attemptId, testId) && await findAttempt(attemptId)) {
+      return res.json({ success: true, skipped: true });
     }
 
     const { error } = await supabase
       .from('test_sessions')
       .upsert({
-        id,
+        id: draftIdOf(studentId, testId),
         test_id: testId,
         user_id: studentId,
         title: title || 'Untitled Test',
@@ -49,7 +105,7 @@ router.post('/api/tests/save-draft', requireAuth, async (req, res) => {
         draft_meta: {
           lastIndex, currentSectionIdx, markedForReview, sectionTimeLeft,
           questions_list: questionsList, sections, mode, time, questions,
-          hasSectionalTiming
+          hasSectionalTiming, attemptId
         }
       });
 
@@ -127,19 +183,18 @@ router.get('/api/tests/drafts/by-test/:testId', requireAuth, async (req, res) =>
 
 // ======================================================================
 // 🎯 ROUTE (NEW): DELETE A DRAFT
-// Called on submit (the draft becomes a submitted row instead) and on
-// explicit "discard draft" from Library. Ownership-scoped so a student can
-// only delete their own draft row.
+// "Discard draft" in the Library, by the id of the test. (A submit removes the
+// draft itself, see save_test_attempt.) Only ever the student's own draft.
 // ======================================================================
-router.delete('/api/tests/drafts/:draftId', requireAuth, async (req, res) => {
+router.delete('/api/tests/drafts/:testId', requireAuth, async (req, res) => {
   try {
     const studentId = req.verifiedUserId; // ✅ server-verified
-    const { draftId } = req.params;
+    const { testId } = req.params;
 
     const { error } = await supabase
       .from('test_sessions')
       .delete()
-      .eq('id', draftId)
+      .eq('test_id', testId)
       .eq('user_id', studentId)
       .eq('status', 'draft'); // never touch a submitted row through this route
 
@@ -159,6 +214,8 @@ router.delete('/api/tests/drafts/:draftId', requireAuth, async (req, res) => {
 // ever touches status='draft' rows (so a stray call can never wipe a real
 // graded attempt), and this one only ever touches status='submitted' rows,
 // for the same reason in reverse. Used by Library's "delete history record".
+// The student's place in the ranking stays (table test_ranks): otherwise
+// deleting the first attempt would give a new "first" attempt.
 // ======================================================================
 router.delete('/api/tests/history/:attemptId', requireAuth, async (req, res) => {
   try {
@@ -271,49 +328,28 @@ router.get('/api/tests/load', async (req, res) => {
 });
 
 // ======================================================================
-// 🎯 ROUTE 11 (NEW): TEST RANKINGS — Test Series mock tests only.
-// Not applicable to AI Labs tests, since those are generated per-user and
-// aren't a shared test other students also attempt.
+// 🎯 ROUTE 11: TEST RANKINGS — Test Series papers only (an AI Labs test is
+// made for one student, so there is nobody to compare with).
 //
-// Ranking is by each student's BEST score across all their attempts on
-// this test (combined, not per-attempt-number) — confirmed decision.
+// Only the FIRST attempt of each student counts (Aryan, 31 Dec 2026): after it
+// the student has seen the answers. The scores are in test_ranks, one row per
+// student and paper, written by save_test_attempt and never changed.
 //
-// Auth-gated (requireAuth) because this reveals other students' names —
-// the ONLY place in this app where one user's data is shown to another,
-// so it must never be reachable without a verified session. The actual
-// cross-user read happens inside get_test_rankings(), a SECURITY DEFINER
-// Postgres function whose EXECUTE privilege has been explicitly revoked
-// from both anon and authenticated (verified via get_advisors) — so this
-// backend route, using the service-role client, is the ONLY door into it.
-//
-// Response is intentionally narrow: only full_name + best_score per
-// student for the top10 list, and rank/total_students for the caller's
-// own standing. No user_id, no other profile fields, ever leave this route.
+// requireAuth because this shows other students' names: the only place in the
+// app where one student's data reaches another. Only name and score leave it.
 // ======================================================================
 router.get('/api/tests/rankings', requireAuth, async (req, res) => {
   try {
     const { testId } = req.query;
     if (!testId) return res.status(400).json({ success: false, error: "testId missing bhai!" });
 
-    const { data, error } = await supabase.rpc('get_test_rankings', { p_test_id: testId });
+    const { data, error } = await supabase.rpc('get_test_ranking', { p_test_id: testId, p_user: req.verifiedUserId });
     if (error) throw error;
 
-    const rankings = data || [];
-
-    // top10: name + score only, nothing else.
-    const top10 = rankings.slice(0, 10).map(row => ({
-      full_name: row.full_name,
-      best_score: row.best_score,
-    }));
-
-    // Find the calling (server-verified) user's own row, if they've
-    // attempted this test at all. If they haven't, yourRank is null —
-    // frontend should handle that as "you haven't attempted this test yet"
-    // rather than showing a broken rank.
-    const ownRow = rankings.find(row => row.user_id === req.verifiedUserId);
-    const yourRank = ownRow
-      ? { rank: ownRow.rank, total_students: ownRow.total_students, best_score: ownRow.best_score }
-      : null;
+    // best_score: only for pages still open from before 31 Dec 2026.
+    const top10 = (data?.top10 || []).map(row => ({ rank: row.rank, full_name: row.full_name, score: row.score, best_score: row.score }));
+    const own = data?.yourRank; // null = not attempted yet
+    const yourRank = own ? { rank: own.rank, total_students: own.total_students, score: own.score } : null;
 
     res.json({ success: true, top10, yourRank });
 

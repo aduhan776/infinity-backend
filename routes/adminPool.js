@@ -3,7 +3,7 @@ import { supabase } from '../lib/supabase.js';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
 import { createPerMinuteRateLimit } from '../middleware/rateLimit.js';
 import { getPoolMeta, invalidatePoolMeta } from '../services/pool/meta.js';
-import { paperQuestions } from '../services/questionReports.js';
+import { paperQuestions } from '../services/papers.js';
 import { UUID_RE, applyLatexSafetyNet, isSimilarEnough, questionWordSet, wordSetSimilarity } from '../services/textUtils.js';
 
 // ======================================================================

@@ -2,7 +2,8 @@ import { Router } from 'express';
 import { supabase } from '../lib/supabase.js';
 import { requireAuth } from '../middleware/auth.js';
 import { createPerMinuteRateLimit } from '../middleware/rateLimit.js';
-import { MAX_NOTE_CHARS, REPORT_PLACES, REPORT_REASONS, paperQuestions } from '../services/questionReports.js';
+import { paperQuestions } from '../services/papers.js';
+import { MAX_NOTE_CHARS, REPORT_PLACES, REPORT_REASONS } from '../services/questionReports.js';
 import { UUID_RE } from '../services/textUtils.js';
 
 // ======================================================================

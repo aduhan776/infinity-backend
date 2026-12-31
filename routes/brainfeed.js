@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { supabase } from '../lib/supabase.js';
 import { requireAuth } from '../middleware/auth.js';
 import { getNeuxBalance } from '../services/neux.js';
+import { UUID_RE } from '../services/textUtils.js';
 
 const router = Router();
 
@@ -32,139 +33,59 @@ router.post('/api/brainfeed/deduct-credit', requireAuth, async (req, res) => {
 });
 
 // ======================================================================
-// 🎯 ROUTE (NEW): SAVE / UPDATE A BRAINFEED SESSION'S DATA
-// No credit logic here anymore (moved to /deduct-credit above, which runs
-// at load time). This route just persists the session content:
-//   - attempts_ledger upserts (submit-attempt) are completely untouched
-//     and keep happening exactly as before, per-question, unrelated to this.
-//   - question_ids + answers only — correct answers/explanations are
-//     re-fetched from question_pool at revise-time (AnalysisPortal pattern).
-//   - Updates the existing cumulative brainfeed_count/brainfeed_accuracy
-//     columns on profiles (same aggregation math as before).
-// INSERT-OR-UPDATE: the row's id is the client-generated sessionUUID
-// (the same one used for the credit deduction reference above), not an
-// auto-generated id. This lets "Save and Exit" create a partial row, and
-// later completing that same session (after "Continue Session") update
-// that same row instead of creating a duplicate.
+// 💾 SAVING A BRAINFEED SESSION
+// The browser sends the questions of the session and the chosen options; the
+// database function save_brainfeed_session (31 Dec 2026) does the rest in one
+// step: it counts the right answers against question_pool, stores the session
+// and adds every answer to the student's totals exactly once, however often a
+// session is saved (app put aside, "Save and Exit", finished later). Counts
+// sent by the browser (attempted, correct, isCompleted) are not used.
+// Only sessions the student has paid for are accepted (neux_reservations).
+// → { summary } | { status, error }
 // ======================================================================
+const MAX_SESSION_QUESTIONS = 1000; // a session with many "Load More" batches
+
+async function saveSession(studentId, body) {
+  const { sessionUUID, questionIds, answers, exam, subjectSection, subject } = body;
+  if (!UUID_RE.test(String(sessionUUID || ''))) return { status: 400, error: "sessionUUID is required." };
+  if (!Array.isArray(questionIds) || !Array.isArray(answers) || questionIds.length > MAX_SESSION_QUESTIONS
+    || !questionIds.every(id => UUID_RE.test(String(id)))) {
+    return { status: 400, error: "questionIds and answers arrays are required." };
+  }
+  const chosen = questionIds.map((_, i) => (Number.isInteger(answers[i]) && answers[i] >= 0 && answers[i] < 10 ? answers[i] : null));
+  if (chosen.every(option => option === null)) return { status: 400, error: "Nothing was attempted in this session." };
+
+  const { data, error } = await supabase.rpc('save_brainfeed_session', {
+    p_user: studentId,
+    p_session: sessionUUID,
+    p_question_ids: questionIds,
+    p_answers: chosen,
+    p_label: buildBrainfeedSessionLabel(exam, subjectSection, subject).slice(0, 200)
+  });
+  if (error) {
+    if (/NO_SESSION|TOO_MANY_QUESTIONS/.test(error.message)) return { status: 409, error: "This session could not be recognised." };
+    throw error;
+  }
+  if (!data) return { status: 409, error: "The questions of this session are not available any more." };
+  return { summary: data };
+}
+
 router.post('/api/brainfeed/complete-session', requireAuth, async (req, res) => {
   try {
-    const studentId = req.verifiedUserId; // ✅ server-verified
-    const { sessionUUID, questionIds, answers, attempted, correct, isCompleted, exam, subjectSection, subject } = req.body;
-
-    if (!sessionUUID) {
-      return res.status(400).json({ success: false, error: "sessionUUID is required." });
-    }
-    if (!Array.isArray(questionIds) || !Array.isArray(answers)) {
-      return res.status(400).json({ success: false, error: "questionIds and answers arrays are required." });
-    }
-    if (typeof attempted !== 'number' || typeof correct !== 'number') {
-      return res.status(400).json({ success: false, error: "attempted and correct counts are required." });
-    }
-    if (attempted === 0) {
-      return res.status(400).json({ success: false, error: "Nothing was attempted in this session." });
-    }
-
-    const sessionAccuracy = Math.round((correct / attempted) * 100);
-    const sessionLabel = buildBrainfeedSessionLabel(exam, subjectSection, subject);
-
-    // 🐛 FIX: if this session was already partially saved once (e.g. "Save and
-    // Exit"), profiles.brainfeed_count/accuracy already counted that partial
-    // attempt. Completing the same session later must apply only the DELTA
-    // (attempted - previouslyAttempted), not the full new total again, or
-    // those earlier questions get double-counted into the cumulative stats.
-    const { data: existingSession } = await supabase
-      .from('brainfeed_sessions')
-      .select('score, answers')
-      .eq('id', sessionUUID)
-      .eq('user_id', studentId)
-      .maybeSingle();
-
-    const previouslyAttempted = existingSession
-      ? (existingSession.answers || []).filter(a => a !== null && a !== undefined).length
-      : 0;
-    const previouslyCorrect = existingSession ? (existingSession.score || 0) : 0;
-
-    // Insert-or-update keyed on the client-generated sessionUUID.
-    // upsert() with an explicit id handles both "first save" (Save and Exit,
-    // or a direct finish) and "second save" (finishing after a resume)
-    // without us needing to check existence first.
-    const { data: sessionRow, error: sessionErr } = await supabase
-      .from('brainfeed_sessions')
-      .upsert({
-        id: sessionUUID,
-        user_id: studentId,
-        question_ids: questionIds,
-        answers: answers,
-        score: correct,
-        accuracy: sessionAccuracy,
-        is_completed: !!isCompleted,
-        session_label: sessionLabel
-      })
-      .select()
-      .single();
-
-    if (sessionErr) throw sessionErr;
-
-    // Cumulative stats update — now uses only the DELTA since the last save
-    // of this same session, so a partial "Save and Exit" followed later by
-    // a full completion doesn't double-count the questions from the first save.
-    const deltaAttempted = Math.max(0, attempted - previouslyAttempted);
-    const deltaCorrect = Math.max(0, correct - previouslyCorrect);
-
-    const { data: profile, error: profileReadErr } = await supabase
-      .from('profiles')
-      .select('brainfeed_count, brainfeed_accuracy')
-      .eq('id', studentId)
-      .single();
-
-    if (profileReadErr) throw profileReadErr;
-
-    const oldAttempted = profile?.brainfeed_count || 0;
-    const oldAccuracy = profile?.brainfeed_accuracy || 0;
-    const oldCorrect = Math.round((oldAccuracy / 100) * oldAttempted);
-    const newTotalQuestions = oldAttempted + deltaAttempted;
-    const newTotalCorrect = oldCorrect + deltaCorrect;
-    const newOverallAccuracy = newTotalQuestions > 0 ? Math.round((newTotalCorrect / newTotalQuestions) * 100) : 0;
-
-    const { error: profileUpdateErr } = await supabase
-      .from('profiles')
-      .update({
-        brainfeed_count: newTotalQuestions,
-        brainfeed_accuracy: newOverallAccuracy
-      })
-      .eq('id', studentId);
-
-    if (profileUpdateErr) throw profileUpdateErr;
-
-    res.json({
-      success: true,
-      sessionId: sessionRow.id,
-      metricsSummary: {
-        sessionAccuracy,
-        beforeAccuracy: oldAccuracy,
-        newAccuracy: newOverallAccuracy,
-        // 🆕 newTotalQuestions — the new lifetime brainfeed_count, mirroring
-        // newAccuracy above. Added so the frontend's shared UserDataContext
-        // can update its cached brainfeed_count locally right after a
-        // session completes, instead of only Dashboard/Statistics picking
-        // up the new value on their next independent fetch (which, now
-        // that they read from shared context instead of fetching on every
-        // visit, could otherwise mean a stale count until a reload).
-        newTotalQuestions,
-        attempted,
-        correct
-      }
-    });
-
+    const result = await saveSession(req.verifiedUserId, req.body || {});
+    if (result.error) return res.status(result.status).json({ success: false, error: result.error });
+    // metricsSummary: attempted, correct, sessionAccuracy, beforeAccuracy (before
+    // this session), newAccuracy and newTotalQuestions (the lifetime totals, which
+    // the frontend puts into its shared user data).
+    res.json({ success: true, sessionId: req.body.sessionUUID, metricsSummary: result.summary });
   } catch (error) {
     console.error("❌ Complete BrainFeed Session Error:", error);
-    res.status(500).json({ success: false, error: error.message || "Failed to save session." });
+    res.status(500).json({ success: false, error: "Your session could not be saved right now." });
   }
 });
 
 // ======================================================================
-// 🎯 ROUTE (NEW): BEST-EFFORT SESSION SAVE VIA sendBeacon
+// 🎯 ROUTE: BEST-EFFORT SESSION SAVE VIA sendBeacon
 // navigator.sendBeacon() cannot set custom headers (no Authorization
 // header), so this route accepts the Supabase access token inside the
 // JSON body instead and verifies it manually — same underlying check
@@ -172,57 +93,25 @@ router.post('/api/brainfeed/complete-session', requireAuth, async (req, res) => 
 // This exists purely so a tab close / app backgrounding mid-session can
 // fire a save that actually has a chance of completing before the page
 // is torn down (sendBeacon is designed to survive that, unlike fetch).
-// Saves as incomplete (is_completed: false) — a genuine finish always
-// goes through the normal /complete-session call above.
 // ======================================================================
 router.post('/api/brainfeed/beacon-save', async (req, res) => {
   try {
-    const { accessToken, sessionUUID, questionIds, answers, attempted, correct, exam, subjectSection, subject } = req.body || {};
-
+    const { accessToken, ...session } = req.body || {};
     if (!accessToken) {
       return res.status(401).json({ success: false, error: "Missing access token." });
     }
-
     const { data: authData, error: authErr } = await supabase.auth.getUser(accessToken);
     if (authErr || !authData?.user) {
       return res.status(401).json({ success: false, error: "Invalid or expired session." });
     }
-    const studentId = authData.user.id; // ✅ server-verified, same as requireAuth
 
-    if (!sessionUUID || !Array.isArray(questionIds) || !Array.isArray(answers)) {
-      return res.status(400).json({ success: false, error: "sessionUUID, questionIds, and answers are required." });
-    }
-    if (typeof attempted !== 'number' || attempted === 0) {
-      // Nothing was answered yet — nothing meaningful to save. Not an error,
-      // just a no-op (e.g. the tab closed before the first answer was picked).
-      return res.json({ success: true, skipped: true });
-    }
-
-    const safeCorrect = typeof correct === 'number' ? correct : 0;
-    const sessionAccuracy = Math.round((safeCorrect / attempted) * 100);
-    const sessionLabel = buildBrainfeedSessionLabel(exam, subjectSection, subject);
-
-    const { error: sessionErr } = await supabase
-      .from('brainfeed_sessions')
-      .upsert({
-        id: sessionUUID,
-        user_id: studentId,
-        question_ids: questionIds,
-        answers: answers,
-        score: safeCorrect,
-        accuracy: sessionAccuracy,
-        is_completed: false,
-        session_label: sessionLabel
-      });
-
-    if (sessionErr) throw sessionErr;
-
+    const result = await saveSession(authData.user.id, session);
+    if (result.error) return res.status(result.status).json({ success: false, error: result.error });
     res.json({ success: true });
-
   } catch (error) {
     console.error("❌ Beacon Save Error:", error);
     // sendBeacon doesn't read the response anyway, but keep this consistent.
-    res.status(500).json({ success: false, error: error.message || "Beacon save failed." });
+    res.status(500).json({ success: false, error: "Beacon save failed." });
   }
 });
 
