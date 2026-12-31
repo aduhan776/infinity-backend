@@ -67,8 +67,66 @@ async function saveSession(studentId, body) {
     throw error;
   }
   if (!data) return { status: 409, error: "The questions of this session are not available any more." };
+  if (!chosen.includes(null)) await clearUnfinished(studentId, sessionUUID); // every question answered
   return { summary: data };
 }
+
+// ======================================================================
+// ▶️ THE SESSION TO GO ON WITH ("Resume your session?")
+// brainfeed_sessions.resume_at marks the one session a student has open. It is
+// set when a session is opened, so the student can go on with it on any
+// device, and cleared when every question is answered or on "Start Fresh".
+// ======================================================================
+async function clearUnfinished(studentId, sessionId = null) {
+  let query = supabase.from('brainfeed_sessions').update({ resume_at: null }).eq('user_id', studentId).not('resume_at', 'is', null);
+  if (sessionId) query = query.eq('id', sessionId);
+  const { error } = await query;
+  if (error) throw error;
+}
+
+async function markUnfinished(studentId, sessionId) {
+  const table = () => supabase.from('brainfeed_sessions');
+  const results = await Promise.all([
+    table().update({ resume_at: new Date().toISOString() }).eq('id', sessionId).eq('user_id', studentId),
+    table().update({ resume_at: null }).eq('user_id', studentId).neq('id', sessionId).not('resume_at', 'is', null)
+  ]);
+  const failed = results.find(result => result.error);
+  if (failed) throw failed.error;
+}
+
+// What a session was ordered with (labels, exam and topic); gone after 30 days.
+const orderOf = (studentId, sessionId) => supabase.from('paper_orders').select('request').eq('user_id', studentId).eq('feature', 'brainfeed')
+  .eq('request->>session', sessionId).order('created_at').limit(1).maybeSingle();
+
+// → { session: { id, exam, subjectSection, subject, total, answered } | null }
+router.get('/api/brainfeed/unfinished', requireAuth, async (req, res) => {
+  try {
+    const { data, error } = await supabase.from('brainfeed_sessions').select('id, question_ids, answers, session_label')
+      .eq('user_id', req.verifiedUserId).not('resume_at', 'is', null).order('resume_at', { ascending: false }).limit(1).maybeSingle();
+    if (error) throw error;
+    const answered = (data?.answers || []).filter(a => a !== null).length;
+    if (!data || answered >= data.question_ids.length) return res.json({ success: true, session: null });
+    const { data: order } = await orderOf(req.verifiedUserId, data.id); // only the labels: not worth an error
+    const { exam, subjectSection, subject } = order?.request.client || {};
+    res.json({
+      success: true,
+      session: { id: data.id, exam: exam || '', subjectSection: subjectSection || '', subject: subject || data.session_label || '', total: data.question_ids.length, answered }
+    });
+  } catch (error) {
+    console.error("❌ Unfinished Session Error:", error);
+    res.status(500).json({ success: false, error: "Could not look for an unfinished session." });
+  }
+});
+
+router.post('/api/brainfeed/unfinished/dismiss', requireAuth, async (req, res) => {
+  try {
+    await clearUnfinished(req.verifiedUserId);
+    res.json({ success: true });
+  } catch (error) {
+    console.error("❌ Dismiss Session Error:", error);
+    res.status(500).json({ success: false, error: "Could not do this right now." });
+  }
+});
 
 router.post('/api/brainfeed/complete-session', requireAuth, async (req, res) => {
   try {
@@ -190,7 +248,8 @@ async function loadSessionQuestions(studentId, ids) {
 // 🎯 ROUTE: ONE SESSION TO PRACTISE — GET /api/brainfeed/sessions/:id
 // Opens a session the server has built (or continues it after "Load More"):
 // questions in order, the answers given so far, and what it was ordered with
-// (labels and topic, needed for "Load More"; gone after 30 days).
+// (labels and topic, needed for "Load More"; gone after 30 days). It becomes the
+// session to go on with, see above.
 // ======================================================================
 router.get('/api/brainfeed/sessions/:id', requireAuth, async (req, res) => {
   try {
@@ -199,8 +258,7 @@ router.get('/api/brainfeed/sessions/:id', requireAuth, async (req, res) => {
     if (!UUID_RE.test(id)) return res.status(400).json({ success: false, error: "Session id is required." });
     const [sessionRes, orderRes] = await Promise.all([
       supabase.from('brainfeed_sessions').select('id, question_ids, answers, session_label').eq('id', id).eq('user_id', studentId).maybeSingle(),
-      supabase.from('paper_orders').select('request').eq('user_id', studentId).eq('feature', 'brainfeed')
-        .eq('request->>session', id).order('created_at').limit(1).maybeSingle()
+      orderOf(studentId, id)
     ]);
     if (sessionRes.error) throw sessionRes.error;
     if (orderRes.error) throw orderRes.error;
@@ -217,6 +275,7 @@ router.get('/api/brainfeed/sessions/:id', requireAuth, async (req, res) => {
       answers.push(session.answers[i] ?? null);
     });
     if (!questions.length) return res.status(404).json({ success: false, error: "The questions of this session are not available any more." });
+    if (answers.includes(null)) await markUnfinished(studentId, id);
     res.json({
       success: true,
       session: { id: session.id, label: session.session_label, questions, answers, ...(orderRes.data?.request.client || {}) }
