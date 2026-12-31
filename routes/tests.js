@@ -243,7 +243,7 @@ router.delete('/api/tests/history/:attemptId', requireAuth, async (req, res) => 
 // 🧠 HELPER: Deep-strip correct answers from a mock_tests row's question
 // content, handling BOTH shapes that exist in the table — flat
 // questions_list (non-sectional tests) and sections[].questions
-// (sectional tests). Used by /api/tests/load when reveal=false.
+// (sectional tests). Used by /api/tests/load.
 // ======================================================================
 function stripMockTestAnswers(row) {
   const stripped = { ...row };
@@ -297,15 +297,13 @@ router.get('/api/tests/browse', async (req, res) => {
 });
 
 // ======================================================================
-// 🎯 ROUTE 10 (NEW): LOAD A SINGLE TEST — "Secure Test Delivery" for
-// mock_tests. reveal=false (default) strips answers, for starting/
-// reattempting a test. reveal=true returns full data, for reviewing an
-// already-completed attempt (post-hoc reveal is fine — the student
-// already finished that attempt).
+// 🎯 ROUTE 10: LOAD A TEST SERIES PAPER to start or repeat it. Only for a
+// signed-in student and never with answers, whatever the request asks for.
+// The answers come with a saved attempt: /api/tests/submit, /api/tests/attempts.
 // ======================================================================
-router.get('/api/tests/load', async (req, res) => {
+router.get('/api/tests/load', requireAuth, async (req, res) => {
   try {
-    const { testId, reveal } = req.query;
+    const { testId } = req.query;
     if (!testId) return res.status(400).json({ success: false, error: "testId missing bhai!" });
 
     const { data, error } = await supabase
@@ -317,9 +315,7 @@ router.get('/api/tests/load', async (req, res) => {
     if (error) throw error;
     if (!data) return res.status(404).json({ success: false, error: "Test not found." });
 
-    const responseTest = (reveal === 'true') ? data : stripMockTestAnswers(data);
-
-    res.json({ success: true, test: responseTest });
+    res.json({ success: true, test: stripMockTestAnswers(data) });
 
   } catch (error) {
     console.error("❌ Test Load Error:", error);
@@ -346,8 +342,7 @@ router.get('/api/tests/rankings', requireAuth, async (req, res) => {
     const { data, error } = await supabase.rpc('get_test_ranking', { p_test_id: testId, p_user: req.verifiedUserId });
     if (error) throw error;
 
-    // best_score: only for pages still open from before 31 Dec 2026.
-    const top10 = (data?.top10 || []).map(row => ({ rank: row.rank, full_name: row.full_name, score: row.score, best_score: row.score }));
+    const top10 = (data?.top10 || []).map(row => ({ rank: row.rank, full_name: row.full_name, score: row.score }));
     const own = data?.yourRank; // null = not attempted yet
     const yourRank = own ? { rank: own.rank, total_students: own.total_students, score: own.score } : null;
 

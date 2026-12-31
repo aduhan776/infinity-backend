@@ -120,7 +120,7 @@ router.post('/api/brainfeed/beacon-save', async (req, res) => {
 // Used by the "Revise Previous Sessions" card. Returns lightweight
 // metadata only (no question content) so the list loads fast; full
 // question data is fetched separately when the user opens a specific
-// session to revise, via /api/pool/questions-by-ids (already exists).
+// session to revise, via /api/brainfeed/questions-by-ids.
 // ======================================================================
 router.get('/api/brainfeed/history', requireAuth, async (req, res) => {
   try {
@@ -163,10 +163,7 @@ router.get('/api/brainfeed/history', requireAuth, async (req, res) => {
 
 // ======================================================================
 // 🎯 ROUTE (NEW): BRAINFEED QUESTIONS-BY-IDS (for Revise Previous Sessions)
-// Same ownership-checked pattern as /api/pool/questions-by-ids above, but
-// checks brainfeed_sessions instead of test_sessions — the two are kept
-// as separate routes on purpose so the existing AI Labs route above stays
-// completely untouched.
+// Answers only come with the student's own saved session, checked below.
 // ======================================================================
 router.post('/api/brainfeed/questions-by-ids', requireAuth, async (req, res) => {
   try {

@@ -155,36 +155,6 @@ router.post('/api/ailabs/save-generated-test', requireAuth, async (req, res) => 
 });
 
 // ======================================================================
-// 🎯 ROUTE (NEW): MARK A GENERATED TEST AS ATTEMPTED
-// Called by TestPortal right after a successful attempt submission, so the
-// "tests you generated but haven't taken yet" list stays accurate.
-// ======================================================================
-router.post('/api/ailabs/mark-attempted', requireAuth, async (req, res) => {
-  try {
-    const studentId = req.verifiedUserId; // ✅ server-verified
-    const { testId } = req.body;
-
-    if (!testId) {
-      return res.status(400).json({ success: false, error: "testId is required." });
-    }
-
-    const { error } = await supabase
-      .from('ai_generated_tests')
-      .update({ is_attempted: true })
-      .eq('id', testId)
-      .eq('user_id', studentId);
-
-    if (error) throw error;
-
-    res.json({ success: true });
-
-  } catch (error) {
-    console.error("❌ Mark Attempted Error:", error);
-    res.status(500).json({ success: false, error: error.message || "Failed to mark test as attempted." });
-  }
-});
-
-// ======================================================================
 // 🎯 ROUTE (NEW): LIST GENERATED AI LABS TESTS
 // Backs the future "your generated tests" screen. Returns metadata plus the
 // stored structure, so a test can be reopened on any device.
