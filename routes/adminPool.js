@@ -3,6 +3,7 @@ import { supabase } from '../lib/supabase.js';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
 import { createPerMinuteRateLimit } from '../middleware/rateLimit.js';
 import { getPoolMeta, invalidatePoolMeta } from '../services/pool/meta.js';
+import { questionVersion, savePaperEdits, storedQuestion } from '../services/paperEdits.js';
 import { paperQuestions } from '../services/papers.js';
 import { resolveFigures, uploadFigures } from '../services/questionImages.js';
 import { UUID_RE, applyLatexSafetyNet, figureKey, isFigure, isSimilarEnough, questionWordSet, wordSetSimilarity } from '../services/textUtils.js';
@@ -29,6 +30,8 @@ import { UUID_RE, applyLatexSafetyNet, figureKey, isFigure, isSimilarEnough, que
 //   GET  /api/admin/question-reports         questions students reported,
 //                                 most reported first (+ /count for the tab)
 //   POST /api/admin/question-reports/resolve edit / remove / ignore / done
+//   POST /api/admin/question-reports/save-paper corrected questions of one
+//                                 Test Series paper, saved together
 //   POST /api/admin/pool/focus-tags  set a chapter's focus-tag list (set it
 //                                 BEFORE importing that chapter: tags are
 //                                 only added to questions at import)
@@ -547,103 +550,157 @@ router.post('/api/admin/pool/review', ...guard, async (req, res) => {
 // 🚩 Questions students reported (question_reports, written by
 // routes/reports.js). One entry per question with all its open reports.
 // Nothing is switched off automatically: the admin decides here.
-const REPORTED_PAGE_SIZE = 20;
-const MAX_REPORTED_SHOWN = 200;
+const REPORTED_PAGE_SIZE = { pool: 20, test: 5 }; // questions / papers
+const MAX_REPORTED_SHOWN = { pool: 200, test: 50 };
 
-async function reportedCount() {
-  const { data, error } = await supabase.rpc('admin_reported_count');
+// { pool, test, papers }: reported pool questions, Test Series questions, and
+// the papers these are in.
+async function reportedCounts() {
+  const { data, error } = await supabase.rpc('admin_reported_counts');
   if (error) throw error;
-  return data || 0;
+  return data?.[0] || { pool: 0, test: 0, papers: 0 };
 }
 
 router.get('/api/admin/question-reports/count', ...guard, async (req, res) => {
   try {
-    res.json({ success: true, total: await reportedCount() });
+    res.json({ success: true, counts: await reportedCounts() });
   } catch (error) {
     console.error("❌ Admin reported count error:", error);
     res.status(500).json({ success: false, error: "Could not load the number of reported questions." });
   }
 });
 
-// ?limit= how many questions to return (the page asks for 20 more each time).
+const reportInfo = (r) => ({
+  key: r.question_key,
+  reports: r.reports,
+  reasons: r.reasons || {},
+  notes: r.notes || [],
+  lastReportId: r.last_report_id,
+  lastReportedAt: r.last_reported_at,
+  closedBefore: r.closed_before
+});
+
+async function reportedPoolQuestions(rows) {
+  if (!rows.length) return [];
+  const [meta, { data, error }] = await Promise.all([
+    getPoolMeta(),
+    supabase.from('question_pool')
+      .select('id, subtopic_id, level, subject, topic, type, question_text, question_image, options, correct_option_index, explanation, tags, is_active, attempt_users, correct_count')
+      .in('id', rows.map(r => r.question_id))
+  ]);
+  if (error) throw error;
+  const byId = new Map(data.map(q => [q.id, q]));
+  return rows.map(r => {
+    const q = byId.get(r.question_id);
+    if (!q) return null; // deleted a moment ago
+    const c = meta.taxById.get(q.subtopic_id);
+    return {
+      ...reportInfo(r),
+      kind: 'pool',
+      type: q.type,
+      subject: c?.subject || q.subject, chapter: c?.subtopic || q.topic || 'Off-syllabus', level: q.level,
+      focusTags: c?.focus_tags || [],
+      active: q.is_active,
+      attemptedBy: q.attempt_users,
+      correctBy: q.correct_count,
+      question: q.question_text, image: q.question_image, options: q.options || [], correctOptionIndex: q.correct_option_index,
+      explanation: q.explanation, tags: q.tags || []
+    };
+  }).filter(Boolean);
+}
+
+// One entry per paper with all its reported questions; the rows come sorted.
+async function reportedPapers(rows) {
+  if (!rows.length) return [];
+  const ids = [...new Set(rows.map(r => r.test_id))];
+  const { data, error } = await supabase.from('mock_tests').select('id, title, category_name, series_name, questions_list, sections').in('id', ids);
+  if (error) throw error;
+  const byId = new Map(data.map(t => [t.id, t]));
+  return ids.filter(id => byId.has(id)).map(id => {
+    const test = byId.get(id);
+    const all = paperQuestions(test);
+    const own = rows.filter(r => r.test_id === id);
+    return {
+      testId: id, title: test.title, category: test.category_name, series: test.series_name,
+      reports: own.reduce((n, r) => n + r.reports, 0),
+      questions: own.map(r => {
+        // A paper that got shorter meanwhile: keep the entry, so it can be closed.
+        const q = all[r.test_question_no - 1];
+        const stored = storedQuestion(test, r.test_question_no);
+        const correct = Number.parseInt(q?.correct ?? q?.correctOptionIndex, 10);
+        return {
+          ...reportInfo(r),
+          kind: 'test',
+          type: q?.type || 'Objective',
+          questionNo: r.test_question_no, sectionName: q?.sectionName || null,
+          version: stored ? questionVersion(stored) : null, // null: cannot be edited
+          question: q?.question || 'This question is not in the paper any more.', image: q?.image || null, options: q?.options || [],
+          correctOptionIndex: Number.isInteger(correct) ? correct : null,
+          explanation: q?.explanation || null, tags: []
+        };
+      })
+    };
+  });
+}
+
+// ?kind=pool: questions, ?kind=test: papers. ?limit= how many of them (the
+// page asks for more each time).
 router.get('/api/admin/question-reports', ...guard, async (req, res) => {
   try {
-    const limit = Math.min(MAX_REPORTED_SHOWN, Math.max(1, parseInt(req.query.limit, 10) || REPORTED_PAGE_SIZE));
-    const [total, listRes, meta] = await Promise.all([
-      reportedCount(),
-      supabase.rpc('admin_reported_questions', { p_limit: limit }),
-      getPoolMeta()
+    const kind = req.query.kind === 'test' ? 'test' : 'pool';
+    const limit = Math.min(MAX_REPORTED_SHOWN[kind], Math.max(1, parseInt(req.query.limit, 10) || REPORTED_PAGE_SIZE[kind]));
+    const [counts, { data, error }] = await Promise.all([
+      reportedCounts(),
+      supabase.rpc('admin_reported_list', { p_kind: kind, p_limit: limit })
     ]);
-    if (listRes.error) throw listRes.error;
-    const rows = listRes.data || [];
-
-    const poolIds = rows.map(r => r.question_id).filter(Boolean);
-    const testIds = [...new Set(rows.map(r => r.test_id).filter(Boolean))];
-    const [poolRes, testRes] = await Promise.all([
-      poolIds.length
-        ? supabase.from('question_pool').select('id, subtopic_id, level, subject, topic, type, question_text, question_image, options, correct_option_index, explanation, tags, is_active, attempt_users, correct_count').in('id', poolIds)
-        : { data: [] },
-      testIds.length
-        ? supabase.from('mock_tests').select('id, title, category_name, questions_list, sections').in('id', testIds)
-        : { data: [] }
-    ]);
-    if (poolRes.error) throw poolRes.error;
-    if (testRes.error) throw testRes.error;
-    const poolById = new Map((poolRes.data || []).map(q => [q.id, q]));
-    const testById = new Map((testRes.data || []).map(t => [t.id, t]));
-
-    const questions = rows.map(r => {
-      const item = {
-        key: r.question_key,
-        reports: r.reports,
-        reasons: r.reasons || {},
-        notes: r.notes || [],
-        lastReportId: r.last_report_id,
-        lastReportedAt: r.last_reported_at,
-        closedBefore: r.closed_before
-      };
-      if (r.question_id) {
-        const q = poolById.get(r.question_id);
-        if (!q) return null; // deleted a moment ago
-        const c = meta.taxById.get(q.subtopic_id);
-        return {
-          ...item,
-          kind: 'pool',
-          type: q.type,
-          subject: c?.subject || q.subject, chapter: c?.subtopic || q.topic || 'Off-syllabus', level: q.level,
-          focusTags: c?.focus_tags || [],
-          active: q.is_active,
-          attemptedBy: q.attempt_users,
-          correctBy: q.correct_count,
-          question: q.question_text, image: q.question_image, options: q.options || [], correctOptionIndex: q.correct_option_index,
-          explanation: q.explanation, tags: q.tags || []
-        };
-      }
-      const test = testById.get(r.test_id);
-      if (!test) return null; // deleted a moment ago
-      // A paper that got shorter meanwhile: keep the entry, so it can be closed.
-      const q = paperQuestions(test)[r.test_question_no - 1] || { question: 'This question is not in the paper any more.' };
-      const correct = Number.parseInt(q.correct ?? q.correctOptionIndex, 10);
-      return {
-        ...item,
-        kind: 'test',
-        type: q.type || 'Objective',
-        testTitle: test.title, category: test.category_name, questionNo: r.test_question_no, sectionName: q.sectionName || null,
-        question: q.question, image: q.image || null, options: q.options || [], correctOptionIndex: Number.isInteger(correct) ? correct : null,
-        explanation: q.explanation || null, tags: []
-      };
-    }).filter(Boolean);
-
-    res.json({ success: true, total, questions });
+    if (error) throw error;
+    res.json({
+      success: true, counts,
+      ...(kind === 'test' ? { papers: await reportedPapers(data || []) } : { questions: await reportedPoolQuestions(data || []) })
+    });
   } catch (error) {
     console.error("❌ Admin reported list error:", error);
     res.status(500).json({ success: false, error: "Could not load the reported questions." });
   }
 });
 
+// Checks a corrected question of a paper with the rules of the pool.
+const PAPER_FIGURES = { id: 'tests', focus_tags: [] }; // its pictures go into the folder "tests"
+function inspectPaperQuestion(question, old) {
+  const { q, files, errors } = inspectQuestion(question, PAPER_FIGURES, [], old);
+  // The same clean-up for the stored options, so only real changes count.
+  const tidy = (options) => applyLatexSafetyNet({ options: options.map(o => cleanText(String(o))) }).options;
+  return { q, files, messages: describe(errors).map(e => e.message), tidy };
+}
+
+// body: { testId, confirmed?, edits: [{ questionNo, version, lastReportId, question }] }
+// All edits or none. saved: false comes with
+//   problems  what is wrong, per question
+//   confirm   { attempts } whose marks would change: send again with confirmed
+router.post('/api/admin/question-reports/save-paper', ...guard, async (req, res) => {
+  try {
+    const { testId, edits, confirmed } = req.body || {};
+    const valid = typeof testId === 'string' && testId && Array.isArray(edits) && edits.length > 0 && edits.length <= MAX_IMPORT_BATCH
+      && edits.every(e => Number.isInteger(e?.questionNo) && e.questionNo > 0 && typeof e.version === 'string' && e.question
+        && (e.lastReportId == null || Number.isSafeInteger(e.lastReportId)))
+      && new Set(edits.map(e => e.questionNo)).size === edits.length;
+    if (!valid) return res.status(400).json({ success: false, error: 'Nothing to save. Reload the list and try again.' });
+
+    const result = await savePaperEdits({
+      testId, edits, confirmed: confirmed === true, adminId: req.verifiedUserId, inspect: inspectPaperQuestion, upload: uploadFigures
+    });
+    if (result.error) return res.status(result.status).json({ success: false, error: result.error });
+    if (result.saved) console.log(`✏️ Paper corrected: ${testId}, questions ${edits.map(e => e.questionNo).join(', ')}, ${result.attempts} attempt(s) marked again`);
+    res.json({ success: true, ...result, ...(result.saved ? { counts: await reportedCounts() } : {}) });
+  } catch (error) {
+    console.error("❌ Paper correction error:", error);
+    res.status(500).json({ success: false, error: "The changes could not be saved. Nothing was changed, please try again." });
+  }
+});
+
 // body: { key, action, lastReportId, question? }
 //   pool question:        'edit' (with question) | 'remove' | 'ignore'
-//   Test Series question: 'done' | 'ignore' (the paper itself is not changed here)
+//   Test Series question: 'done' | 'ignore' (corrections: save-paper above)
 router.post('/api/admin/question-reports/resolve', ...guard, async (req, res) => {
   try {
     const { key, action, lastReportId, question } = req.body || {};
@@ -680,7 +737,7 @@ router.post('/api/admin/question-reports/resolve', ...guard, async (req, res) =>
     }
 
     console.log(`🚩 Reports handled: ${key} -> ${action}`);
-    res.json({ success: true, result: action, total: await reportedCount() });
+    res.json({ success: true, result: action, counts: await reportedCounts() });
   } catch (error) {
     console.error("❌ Admin report action error:", error);
     res.status(500).json({ success: false, error: "Could not update this question." });
