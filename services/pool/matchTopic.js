@@ -7,7 +7,7 @@ import { normAlias } from './meta.js';
 //   chapter / chapters / topic / subject   { subtopicIds }
 //   tag         a part of one chapter      { subtopicIds: [one], focusTag }
 //   crossTopic  a topic across chapters    { subtopicIds, crossTopic: { subject, tag } }
-// The page sends focusTag / crossTopic back with get-questions. A page that
+// The page sends focusTag / crossTopic back with an order. A page that
 // does not know them yet still works: it sends the chapters only.
 // ----------------------------------------------------------------------
 

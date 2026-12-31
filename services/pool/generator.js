@@ -143,6 +143,7 @@ async function loadExclusionsByChapter(chapterIds, qType) {
 //             tag?, cross? }]
 //   tag    the chapter's own tag to write for (saved as the first tag)
 //   cross  { tag, label }: a topic across chapters (saved as the second tag)
+//   avoid  without a chapter: rows that must not be repeated
 // Returns { rows: [saved question_pool rows + _key of their entry], failed }
 export async function generateAndSave({ entries, qType, meta, origin }) {
   const wanted = entries.filter(e => e.need > 0);
@@ -157,7 +158,7 @@ export async function generateAndSave({ entries, qType, meta, origin }) {
   const closeness = (e, row) => (row.tags || []).includes(e.cross?.tag ?? e.tag) ? 0 : 1;
   const dedupeByKey = new Map(wanted.map(e => [
     e.key,
-    (e.chapter ? existing.get(e.chapter.id) || [] : []).slice().sort((a, b) => closeness(e, a) - closeness(e, b))
+    (e.chapter ? existing.get(e.chapter.id) || [] : e.avoid || []).slice().sort((a, b) => closeness(e, a) - closeness(e, b))
   ]));
   // Two entries can be two tags of one chapter: a new question counts for both.
   const sameChapter = (e) => (e.chapter ? wanted.filter(o => o.chapter?.id === e.chapter.id) : [e]);

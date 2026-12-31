@@ -16,6 +16,8 @@ import examPatternRoutes from './routes/examPatterns.js';
 import poolRoutes from './routes/pool.js';
 import adminPoolRoutes from './routes/adminPool.js';
 import reportRoutes from './routes/reports.js';
+import orderRoutes from './routes/orders.js';
+import { recoverOrders, releaseOrders, watchOrders } from './services/orders/build.js';
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -48,6 +50,7 @@ app.use(express.urlencoded({ limit: '15mb', extended: true }));
 
 app.get('/', (req, res) => {
   res.send('Infinity Airtight Production Engine Live! ⚡🚀');
+  recoverOrders(); // this address is also the 10-minute ping
 });
 
 // Each router carries the full /api/... paths, so every URL is unchanged.
@@ -62,5 +65,15 @@ app.use(examPatternRoutes);
 app.use(poolRoutes);
 app.use(adminPoolRoutes);
 app.use(reportRoutes);
+app.use(orderRoutes);
 
-app.listen(PORT, () => console.log(`🔥 Production Secure Server running active on port: ${PORT}`));
+app.listen(PORT, () => {
+  console.log(`🔥 Production Secure Server running active on port: ${PORT}`);
+  watchOrders();
+});
+
+// A deploy stops this server: hand its unfinished orders to the next one.
+process.on('SIGTERM', async () => {
+  await releaseOrders();
+  process.exit(0);
+});

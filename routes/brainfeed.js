@@ -13,14 +13,14 @@ const router = Router();
 // a credit is deducted (credit_transactions.session_label) and when the
 // session's own data is saved (brainfeed_sessions.session_label) — kept as
 // one function so the two labels for the same session never drift apart.
-function buildBrainfeedSessionLabel(exam, subjectSection, subject) {
+export function buildBrainfeedSessionLabel(exam, subjectSection, subject) {
   return [exam, subjectSection, subject].filter(Boolean).length > 0
     ? `${exam || 'BrainFeed'} — ${subjectSection || ''}${subject ? ': ' + subject : ''}`.trim()
     : 'BrainFeed Session';
 }
 
-// Charging now happens on the server inside /api/pool/get-questions,
-// before any question is made (see services/neux.js). This retired route
+// Charging now happens on the server when a session is ordered
+// (routes/orders.js). This retired route
 // only answers so an old open tab doesn't show an error; it charges nothing.
 router.post('/api/brainfeed/deduct-credit', requireAuth, async (req, res) => {
   try {
@@ -146,7 +146,9 @@ router.get('/api/brainfeed/history', requireAuth, async (req, res) => {
       accuracy: s.accuracy,
       createdAt: s.created_at,
       isCompleted: !!s.is_completed,
-      sessionLabel: s.session_label || 'BrainFeed Session'
+      sessionLabel: s.session_label || 'BrainFeed Session',
+      // Built by the server and not answered yet: it waits for the student.
+      isWaiting: !(s.answers || []).some(a => a !== null)
     }));
 
     res.json({
@@ -158,6 +160,70 @@ router.get('/api/brainfeed/history', requireAuth, async (req, res) => {
   } catch (error) {
     console.error("❌ BrainFeed History Error:", error);
     res.status(500).json({ success: false, error: error.message || "Failed to fetch history." });
+  }
+});
+
+// The question rows of a session, with "saved" for the ones in the student's
+// Library, so the "Saved" badge is right. Best-effort: a failure there only
+// costs the badge, never the questions themselves.
+async function loadSessionQuestions(studentId, ids) {
+  const { data: poolRows, error: poolErr } = await supabase
+    .from('question_pool')
+    .select('*')
+    .in('id', ids);
+  if (poolErr) throw poolErr;
+
+  let savedIds = new Set();
+  const { data: savedRows, error: savedErr } = await supabase
+    .from('attempts_ledger')
+    .select('question_id')
+    .eq('student_id', studentId)
+    .eq('saved', true)
+    .in('question_id', ids);
+  if (savedErr) console.warn("⚠️ BrainFeed saved-flag lookup failed:", savedErr.message);
+  else savedIds = new Set((savedRows || []).map(r => String(r.question_id)));
+
+  return (poolRows || []).map(q => ({ ...q, saved: savedIds.has(String(q.id)) }));
+}
+
+// ======================================================================
+// 🎯 ROUTE: ONE SESSION TO PRACTISE — GET /api/brainfeed/sessions/:id
+// Opens a session the server has built (or continues it after "Load More"):
+// questions in order, the answers given so far, and what it was ordered with
+// (labels and topic, needed for "Load More"; gone after 30 days).
+// ======================================================================
+router.get('/api/brainfeed/sessions/:id', requireAuth, async (req, res) => {
+  try {
+    const studentId = req.verifiedUserId;
+    const { id } = req.params;
+    if (!UUID_RE.test(id)) return res.status(400).json({ success: false, error: "Session id is required." });
+    const [sessionRes, orderRes] = await Promise.all([
+      supabase.from('brainfeed_sessions').select('id, question_ids, answers, session_label').eq('id', id).eq('user_id', studentId).maybeSingle(),
+      supabase.from('paper_orders').select('request').eq('user_id', studentId).eq('feature', 'brainfeed')
+        .eq('request->>session', id).order('created_at').limit(1).maybeSingle()
+    ]);
+    if (sessionRes.error) throw sessionRes.error;
+    if (orderRes.error) throw orderRes.error;
+    const session = sessionRes.data;
+    if (!session) return res.status(404).json({ success: false, error: "This session was not found in your account." });
+
+    const byId = new Map((await loadSessionQuestions(studentId, session.question_ids)).map(q => [String(q.id), q]));
+    const questions = [];
+    const answers = [];
+    session.question_ids.forEach((qid, i) => {
+      const q = byId.get(String(qid));
+      if (!q) return; // deleted from the pool in the meantime
+      questions.push({ id: q.id, question: q.question_text, options: q.options, correctOptionIndex: q.correct_option_index, explanation: q.explanation, saved: q.saved });
+      answers.push(session.answers[i] ?? null);
+    });
+    if (!questions.length) return res.status(404).json({ success: false, error: "The questions of this session are not available any more." });
+    res.json({
+      success: true,
+      session: { id: session.id, label: session.session_label, questions, answers, ...(orderRes.data?.request.client || {}) }
+    });
+  } catch (error) {
+    console.error("❌ BrainFeed Session Fetch Error:", error);
+    res.status(500).json({ success: false, error: "This session could not be opened right now. Please try again." });
   }
 });
 
@@ -194,27 +260,7 @@ router.post('/api/brainfeed/questions-by-ids', requireAuth, async (req, res) => 
       return res.json({ success: true, questions: [] });
     }
 
-    const { data: poolRows, error: poolErr } = await supabase
-      .from('question_pool')
-      .select('*')
-      .in('id', safeIds);
-
-    if (poolErr) throw poolErr;
-
-    // Mark the ones this student has saved to their Library, so Revise can
-    // show "Saved" instead of "Save". Best-effort: a failure here only
-    // costs the badge, never the questions themselves.
-    let savedIds = new Set();
-    const { data: savedRows, error: savedErr } = await supabase
-      .from('attempts_ledger')
-      .select('question_id')
-      .eq('student_id', studentId)
-      .eq('saved', true)
-      .in('question_id', safeIds);
-    if (savedErr) console.warn("⚠️ BrainFeed saved-flag lookup failed:", savedErr.message);
-    else savedIds = new Set((savedRows || []).map(r => String(r.question_id)));
-
-    const questions = (poolRows || []).map(q => ({ ...q, saved: savedIds.has(String(q.id)) }));
+    const questions = await loadSessionQuestions(studentId, safeIds);
     res.json({ success: true, questions });
 
   } catch (error) {
