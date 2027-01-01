@@ -262,3 +262,41 @@ export async function submitAttempt(studentId, body) {
   if (!view) return { ok: false, status: 409, attemptIdUsed: true, error: 'This test could not be saved. Please submit again.' };
   return { ok: true, alreadySaved: !created, view };
 }
+
+// ---- How the others did (Solutions, Test Series only) ----
+
+const MIN_FOR_AVERAGE = 2;  // with one student the "average" is the student's own time
+const MIN_FOR_SHARE = 10;   // "38% got it right" says nothing with two or three students
+
+// Per question: average time and how many percent had it right, from the first
+// attempts only (database function get_question_stats). Answers without a right
+// option to compare with (written, no key) get no share.
+// rows: [{ place, answered, avg_seconds, picks: { "<option>": count } }]
+// → { "<place>": { avgSeconds, rightShare } }, null = too few students.
+export function questionStats(rows, key) {
+  const stats = {};
+  (rows || []).forEach(({ place, answered, avg_seconds: avgSeconds, picks }) => {
+    const correct = key[place]?.correct ?? null;
+    const chosen = Object.values(picks || {}).reduce((sum, n) => sum + n, 0);
+    stats[place] = {
+      avgSeconds: answered >= MIN_FOR_AVERAGE && avgSeconds ? avgSeconds : null,
+      rightShare: correct !== null && chosen >= MIN_FOR_SHARE ? Math.round(((picks[correct] || 0) / chosen) * 100) : null
+    };
+  });
+  return stats;
+}
+
+// → the stats of the paper of this attempt, {} for an AI Labs paper, null when
+// the attempt is not one of this student: who has not taken the test must not
+// learn from the numbers which answers are right.
+export async function readQuestionStats(studentId, attemptId) {
+  const row = await findAttempt(attemptId);
+  if (!row || row.user_id !== studentId || row.status !== 'submitted') return null;
+  if (String(row.test_id).startsWith('AI-')) return {};
+  const [paper, { data, error }] = await Promise.all([
+    loadPaper(row.test_id, studentId),
+    supabase.rpc('get_question_stats', { p_test_id: row.test_id })
+  ]);
+  if (error) throw error;
+  return paper ? questionStats(data, await answerKey(paper.questions)) : {};
+}

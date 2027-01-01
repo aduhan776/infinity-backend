@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { supabase } from '../lib/supabase.js';
 import { requireAuth } from '../middleware/auth.js';
 import { createPerMinuteRateLimit } from '../middleware/rateLimit.js';
-import { findAttempt, isAttemptIdFor, readAttempt, submitAttempt } from '../services/attempts.js';
+import { findAttempt, isAttemptIdFor, readAttempt, readQuestionStats, submitAttempt } from '../services/attempts.js';
 
 const router = Router();
 
@@ -50,6 +50,22 @@ router.get('/api/tests/attempts/:attemptId', requireAuth, async (req, res) => {
   } catch (error) {
     console.error("❌ Read Attempt Error:", error);
     res.status(500).json({ success: false, error: "This attempt could not be loaded right now. Please try again." });
+  }
+});
+
+// ======================================================================
+// ⏱️ AVERAGE TIME AND "GOT IT RIGHT" PER QUESTION (Solutions)
+// GET /api/tests/attempts/:attemptId/question-stats — numbers only, and only
+// for a student who has submitted this paper.
+// ======================================================================
+router.get('/api/tests/attempts/:attemptId/question-stats', requireAuth, async (req, res) => {
+  try {
+    const stats = await readQuestionStats(req.verifiedUserId, req.params.attemptId);
+    if (!stats) return res.status(404).json({ success: false, error: "This test attempt was not found in your account." });
+    res.json({ success: true, stats });
+  } catch (error) {
+    console.error("❌ Question Stats Error:", error);
+    res.status(500).json({ success: false, error: "The average times could not be loaded right now." });
   }
 });
 
