@@ -4,6 +4,7 @@ import { requireAdmin, requireAuth } from '../middleware/auth.js';
 import { createPerMinuteRateLimit } from '../middleware/rateLimit.js';
 import { getPoolMeta, invalidatePoolMeta } from '../services/pool/meta.js';
 import { questionVersion, savePaperEdits, storedQuestion } from '../services/paperEdits.js';
+import { publishPaper, readPaper } from '../services/paperImport.js';
 import { paperQuestions } from '../services/papers.js';
 import { resolveFigures, uploadFigures } from '../services/questionImages.js';
 import { UUID_RE, applyLatexSafetyNet, figureKey, isFigure, isSimilarEnough, questionWordSet, wordSetSimilarity } from '../services/textUtils.js';
@@ -32,6 +33,10 @@ import { UUID_RE, applyLatexSafetyNet, figureKey, isFigure, isSimilarEnough, que
 //   POST /api/admin/question-reports/resolve edit / remove / ignore / done
 //   POST /api/admin/question-reports/save-paper corrected questions of one
 //                                 Test Series paper, saved together
+//   POST /api/admin/papers/check    a whole Test Series paper from one file:
+//                                 problems, new folders, preview. Saves nothing.
+//   POST /api/admin/papers/publish  same checks again, then the pictures, the
+//                                 folders and the paper are saved
 //   POST /api/admin/pool/focus-tags  set a chapter's focus-tag list (set it
 //                                 BEFORE importing that chapter: tags are
 //                                 only added to questions at import)
@@ -695,6 +700,38 @@ router.post('/api/admin/question-reports/save-paper', ...guard, async (req, res)
   } catch (error) {
     console.error("❌ Paper correction error:", error);
     res.status(500).json({ success: false, error: "The changes could not be saved. Nothing was changed, please try again." });
+  }
+});
+
+// ---- A whole paper from one file (services/paperImport.js) ----
+const inspectNewPaperQuestion = (question) => {
+  const { q, shown, files, errors, warnings } = inspectQuestion(question, PAPER_FIGURES);
+  const codes = [...errors, ...warnings.filter(w => w === 'same_options')];
+  return { q, shown, files, messages: describe(codes).map(e => e.message) };
+};
+
+router.post('/api/admin/papers/check', ...guard, async (req, res) => {
+  try {
+    const { problems, warnings, place, summary, questions } = await readPaper(req.body?.paper, inspectNewPaperQuestion);
+    res.json({ success: true, problems, warnings, place, summary, questions });
+  } catch (error) {
+    console.error("❌ Paper check error:", error);
+    res.status(500).json({ success: false, error: "The file could not be checked. Please try again." });
+  }
+});
+
+router.post('/api/admin/papers/publish', ...guard, async (req, res) => {
+  try {
+    const paper = await readPaper(req.body?.paper, inspectNewPaperQuestion);
+    if (paper.problems.length) return res.status(400).json({ success: false, error: 'This paper has problems now. Choose the file again to see them.' });
+    await uploadFigures(paper.files); // first, so a live paper always has its pictures
+    const id = await publishPaper(paper.row);
+    if (!id) return res.status(409).json({ success: false, error: `"${paper.summary.title}" is already in this folder.` });
+    console.log(`📤 Paper published: ${id} "${paper.summary.title}" (${paper.summary.count} questions) by ${req.verifiedUserId}`);
+    res.json({ success: true, id });
+  } catch (error) {
+    console.error("❌ Paper publish error:", error);
+    res.status(500).json({ success: false, error: "The paper could not be published. Nothing is live, please try again." });
   }
 });
 
