@@ -342,9 +342,9 @@ router.get('/api/tests/rankings', requireAuth, async (req, res) => {
     const { data, error } = await supabase.rpc('get_test_ranking', { p_test_id: testId, p_user: req.verifiedUserId });
     if (error) throw error;
 
-    const top10 = (data?.top10 || []).map(row => ({ rank: row.rank, full_name: row.full_name, score: row.score }));
+    const top10 = (data?.top10 || []).map(row => ({ rank: row.rank, full_name: row.full_name, score: row.score, me: row.me === true }));
     const own = data?.yourRank; // null = not attempted yet
-    const yourRank = own ? { rank: own.rank, total_students: own.total_students, score: own.score } : null;
+    const yourRank = own ? { rank: own.rank, total_students: own.total_students, full_name: own.full_name, score: own.score } : null;
 
     // Average and highest marks of the same first attempts; null = nobody yet.
     const mark = (value) => (value === null || value === undefined ? null : Number(value));
