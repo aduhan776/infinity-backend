@@ -346,7 +346,9 @@ router.get('/api/tests/rankings', requireAuth, async (req, res) => {
     const own = data?.yourRank; // null = not attempted yet
     const yourRank = own ? { rank: own.rank, total_students: own.total_students, score: own.score } : null;
 
-    res.json({ success: true, top10, yourRank });
+    // Average and highest marks of the same first attempts; null = nobody yet.
+    const mark = (value) => (value === null || value === undefined ? null : Number(value));
+    res.json({ success: true, top10, yourRank, average: mark(data?.average), highest: mark(data?.highest) });
 
   } catch (error) {
     console.error("❌ Test Rankings Error:", error);
