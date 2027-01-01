@@ -17,6 +17,7 @@ import poolRoutes from './routes/pool.js';
 import adminPoolRoutes from './routes/adminPool.js';
 import reportRoutes from './routes/reports.js';
 import orderRoutes from './routes/orders.js';
+import accountRoutes from './routes/account.js';
 import { recoverOrders, releaseOrders, watchOrders } from './services/orders/build.js';
 
 const app = express();
@@ -66,6 +67,7 @@ app.use(poolRoutes);
 app.use(adminPoolRoutes);
 app.use(reportRoutes);
 app.use(orderRoutes);
+app.use(accountRoutes);
 
 app.listen(PORT, () => {
   console.log(`🔥 Production Secure Server running active on port: ${PORT}`);

@@ -193,6 +193,9 @@ router.post('/api/payments/webhook', async (req, res) => {
       if (rpcErr) throw rpcErr;
       const row = Array.isArray(rows) ? rows[0] : rows;
       console.log(`💳 Webhook ${event}: order=${orderId} credited=${!!row?.credited}`);
+      // balance null = the account is deleted. Money that arrived after that is
+      // marked refund_due and shown to the admin (routes/account.js).
+      if (row && row.balance === null) console.warn(`💸 Webhook for a deleted account: order=${orderId}`);
     } else if (event === 'payment.failed') {
       if (payment.status === 'created') {
         await supabase.from('payments')
