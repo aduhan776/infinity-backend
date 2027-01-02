@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { supabase } from '../lib/supabase.js';
 import { requireAuth } from '../middleware/auth.js';
 import { createPerMinuteRateLimit } from '../middleware/rateLimit.js';
+import { trimPhotos } from '../services/photoSpace.js';
 import { findAttempt, isAttemptIdFor, readAttempt, readQuestionStats, submitAttempt } from '../services/attempts.js';
 
 const router = Router();
@@ -30,6 +31,7 @@ router.post('/api/tests/submit', requireAuth, createPerMinuteRateLimit('submit-t
     const { view, alreadySaved } = result;
     if (!alreadySaved) console.log(`📝 Attempt saved: ${view.attempt.id} score=${view.attempt.score}`);
     res.json({ success: true, alreadySaved, ...view });
+    if (!alreadySaved && Object.keys(view.attempt.uploads || {}).length) trimPhotos();
   } catch (error) {
     console.error("❌ Submit Test Error:", error);
     res.status(500).json({ success: false, error: "Your test could not be saved right now. Please try again." });
@@ -86,7 +88,24 @@ router.get('/api/tests/attempts/:attemptId/question-stats', requireAuth, async (
 // ======================================================================
 const draftIdOf = (studentId, testId) => `draft:${studentId}:${testId}`;
 
-router.post('/api/tests/save-draft', requireAuth, async (req, res) => {
+// Limits, so that nobody can fill the database (2 Jan 2027). A usual draft has
+// about 50 KB and the app saves about once a minute. `limit` tells the app that
+// trying again does not help: it shows the text to the student.
+const MAX_DRAFTS = 50;
+const MAX_DRAFT_BYTES = 2 * 1024 * 1024;
+const MAX_TEST_ID_LENGTH = 200;
+
+// The paused tests that must go before this one fits, oldest first. Usually
+// none; a test that is paused already always fits.
+async function draftsInTheWay(studentId, testId) {
+  const { data, error } = await supabase.from('test_sessions').select('id, test_id, title')
+    .eq('user_id', studentId).eq('status', 'draft').order('created_at');
+  if (error) throw error;
+  if (data.some(d => d.test_id === testId)) return [];
+  return data.slice(0, Math.max(0, data.length - MAX_DRAFTS + 1));
+}
+
+router.post('/api/tests/save-draft', requireAuth, createPerMinuteRateLimit('save-draft', 20), async (req, res) => {
   try {
     const studentId = req.verifiedUserId; // ✅ server-verified
     const {
@@ -95,7 +114,7 @@ router.post('/api/tests/save-draft', requireAuth, async (req, res) => {
       questionsList, sections, mode, time, questions, hasSectionalTiming
     } = req.body;
 
-    if (!testId || typeof testId !== 'string') {
+    if (!testId || typeof testId !== 'string' || testId.length > MAX_TEST_ID_LENGTH) {
       return res.status(400).json({ success: false, error: "testId is required." });
     }
     // A save that was still on its way when the test was submitted must not
@@ -103,6 +122,14 @@ router.post('/api/tests/save-draft', requireAuth, async (req, res) => {
     if (isAttemptIdFor(attemptId, testId) && await findAttempt(attemptId)) {
       return res.json({ success: true, skipped: true });
     }
+    if (Buffer.byteLength(JSON.stringify(req.body)) > MAX_DRAFT_BYTES) {
+      return res.status(413).json({ success: false, limit: true, error: "This test is too big to be saved for later. Please finish and submit it now." });
+    }
+    // The oldest paused test makes room, but only when the student presses "Save
+    // for later" (makeRoom). The app also saves by itself every minute: that must
+    // not delete a paused test for one that is perhaps finished in an hour.
+    const inTheWay = await draftsInTheWay(studentId, testId);
+    if (inTheWay.length && req.body.makeRoom !== true) return res.json({ success: false, full: true });
 
     const { error } = await supabase
       .from('test_sessions')
@@ -126,6 +153,13 @@ router.post('/api/tests/save-draft', requireAuth, async (req, res) => {
       });
 
     if (error) throw error;
+
+    // Only now that the new one is safe.
+    if (inTheWay.length) {
+      const { error: deleteError } = await supabase.from('test_sessions').delete()
+        .in('id', inTheWay.map(d => d.id)).eq('user_id', studentId).eq('status', 'draft');
+      if (deleteError) console.error("❌ Oldest paused test not deleted:", deleteError.message);
+    }
 
     res.json({ success: true });
 

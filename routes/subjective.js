@@ -21,6 +21,17 @@ const router = Router();
 // ======================================================================
 const attemptsBeingChecked = new Set();
 
+// Every check costs money (Gemini). The day changes at midnight in India.
+// Counted in the database (table written_checks), so a restart does not reset it.
+const WRITTEN_CHECKS_PER_DAY = 200;
+
+// count < 0 gives back. → what is left after this, or null when it is not enough.
+async function takeChecks(studentId, count) {
+  const { data, error } = await supabase.rpc('take_written_checks', { p_user: studentId, p_count: count, p_limit: WRITTEN_CHECKS_PER_DAY });
+  if (error) throw error;
+  return data;
+}
+
 router.post('/api/tests/evaluate-subjective', requireAuth, createPerMinuteRateLimit('evaluate-answers', 30), async (req, res) => {
   const studentId = req.verifiedUserId;
   const { attemptId, testId, items } = req.body || {};
@@ -33,6 +44,7 @@ router.post('/api/tests/evaluate-subjective', requireAuth, createPerMinuteRateLi
     return res.status(409).json({ success: false, error: "Your answers are already being checked. Please wait a moment." });
   }
   attemptsBeingChecked.add(lock);
+  let takenChecks = null; // answers still in here got no marks
   try {
     if (await findAttempt(attemptId)) return res.json({ success: true, alreadySubmitted: true });
     const paper = await loadPaper(testId, studentId);
@@ -51,6 +63,10 @@ router.post('/api/tests/evaluate-subjective', requireAuth, createPerMinuteRateLi
     }
 
     if (todo.size) {
+      if (await takeChecks(studentId, todo.size) === null) {
+        return res.status(429).json({ success: false, limit: true, error: `Only ${WRITTEN_CHECKS_PER_DAY} written answers can be checked in one day, and your limit for today is reached. Pause this test with "Save for later" and submit it tomorrow. Photos are not saved with a paused test, so you will have to upload them again.` });
+      }
+      takenChecks = todo;
       console.log(`✍️ Checking ${todo.size} written answers: ${attemptId}`);
       const save = async (results) => {
         const rows = [...results].map(([index, result]) => ({
@@ -70,6 +86,7 @@ router.post('/api/tests/evaluate-subjective', requireAuth, createPerMinuteRateLi
     res.json({ success: true });
   } catch (error) {
     console.error("❌ Written answers could not be checked:", error);
+    if (takenChecks?.size) await takeChecks(studentId, -takenChecks.size).catch(err => console.error("❌ Checks not given back:", err.message));
     res.status(503).json({ success: false, error: "Your written answers could not be checked right now. Please submit again in a moment." });
   } finally {
     attemptsBeingChecked.delete(lock);

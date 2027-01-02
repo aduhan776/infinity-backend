@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { supabase } from '../lib/supabase.js';
 import { requireAuth } from '../middleware/auth.js';
+import { isOwnFile } from '../services/filePaths.js';
 
 const router = Router();
 
@@ -23,8 +24,7 @@ router.post('/api/storage/signed-url', requireAuth, async (req, res) => {
       return res.status(400).json({ success: false, error: "path is required." });
     }
 
-    const ownerSegment = path.split('/')[0];
-    if (ownerSegment !== studentId) {
+    if (!isOwnFile(path, studentId)) {
       return res.status(403).json({ success: false, error: "This file does not belong to you." });
     }
 
@@ -33,6 +33,9 @@ router.post('/api/storage/signed-url', requireAuth, async (req, res) => {
       .from('subjective-uploads')
       .createSignedUrl(path, 60 * 10); // 10 minutes — plenty for viewing in AnalysisPortal
 
+    if (error && /not.?found/i.test(error.message)) {
+      return res.status(404).json({ success: false, error: "This photo is not stored any more. Your marks and your analysis stay as they are." });
+    }
     if (error) throw error;
 
     res.json({ success: true, signedUrl: data.signedUrl });

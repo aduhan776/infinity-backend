@@ -1,9 +1,13 @@
 import { Router } from 'express';
 import { supabase } from '../lib/supabase.js';
 import { requireAuth } from '../middleware/auth.js';
+import { isPlainName } from '../services/filePaths.js';
 import { QR_TOKEN_TTL_MS, closeQrToken, createQrToken, qrFolderPath, verifyQrToken } from '../services/qrToken.js';
 
 const router = Router();
+
+// Both become part of a storage path.
+const isQuestionOf = (attemptId, questionIndex) => isPlainName(attemptId) && /^\d{1,4}$/.test(String(questionIndex));
 
 // ---------------------------------------------------------------
 // Desktop: open a QR window for one question.
@@ -13,7 +17,7 @@ router.post('/api/qr/create-session', requireAuth, async (req, res) => {
     const studentId = req.verifiedUserId; // ✅ server-verified
     const { attemptId, questionIndex } = req.body;
 
-    if (!attemptId || questionIndex === undefined || questionIndex === null) {
+    if (!isQuestionOf(attemptId, questionIndex)) {
       return res.status(400).json({ success: false, error: "attemptId and questionIndex are required." });
     }
 
@@ -72,7 +76,7 @@ router.post('/api/qr/signed-upload', async (req, res) => {
       return res.status(401).json({ success: false, expired: true, error: "This upload session has expired. Reopen the QR code on your computer." });
     }
 
-    const safeName = String(fileName || 'photo.jpg').replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safeName = String(fileName || 'photo.jpg').replace(/[^a-zA-Z0-9._-]/g, '_').slice(-120);
     const path = `${qrFolderPath(payload.u, payload.a)}/${payload.q}_${Date.now()}_${safeName}`;
 
     const { data, error } = await supabase.storage
@@ -97,7 +101,7 @@ router.post('/api/qr/list', requireAuth, async (req, res) => {
     const studentId = req.verifiedUserId; // ✅ server-verified
     const { attemptId, questionIndex, token } = req.body;
 
-    if (!attemptId || questionIndex === undefined || questionIndex === null) {
+    if (!isQuestionOf(attemptId, questionIndex)) {
       return res.status(400).json({ success: false, error: "attemptId and questionIndex are required." });
     }
 

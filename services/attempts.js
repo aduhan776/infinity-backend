@@ -1,3 +1,4 @@
+import { isOwnFile } from './filePaths.js';
 import { supabase } from '../lib/supabase.js';
 import { answerKey, loadPaper } from './papers.js';
 import { UUID_RE } from './textUtils.js';
@@ -52,7 +53,7 @@ export function cleanAnswers(questions, raw) {
 export function cleanFiles(raw, studentId) {
   if (!Array.isArray(raw)) return [];
   return raw
-    .filter(f => typeof f?.path === 'string' && f.path.startsWith(`${studentId}/`) && !f.path.includes('..') && f.path.length <= 500)
+    .filter(f => isOwnFile(f?.path, studentId))
     .slice(0, MAX_FILES_PER_QUESTION)
     .map(f => ({ name: String(f.name || '').slice(0, 200), type: String(f.type || 'image/jpeg').slice(0, 100), path: f.path }));
 }
